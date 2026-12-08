@@ -61,9 +61,140 @@ app.get('/api', (req, res) => {
       health: '/api/health',
       users: '/api/users',
       items: '/api/items',
-      categories: '/api/categories'
+      categories: '/api/categories',
+      // Public endpoints (no auth required)
+      books: '/api/public/books',
+      bookDetail: '/api/public/books/:id',
+      bookCategories: '/api/public/categories'
     }
   });
+});
+
+// ============ PUBLIC BOOKS ENDPOINTS (No Auth Required) ============
+
+// Get all books - public listing for external apps
+app.get('/api/public/books', async (req, res) => {
+  try {
+    const { category_id, is_active, limit = 50, offset = 0, currency = 'USD', search } = req.query;
+    
+    let query = db(TABLES.ITEMS)
+      .where(`${TABLES.ITEMS}.is_active`, true)
+      .select(
+        `${TABLES.ITEMS}.id`,
+        `${TABLES.ITEMS}.name`,
+        `${TABLES.ITEMS}.description`,
+        `${TABLES.ITEMS}.prices`,
+        `${TABLES.ITEMS}.created_at`
+      )
+      .orderBy(`${TABLES.ITEMS}.created_at`, 'desc')
+      .limit(parseInt(limit))
+      .offset(parseInt(offset));
+
+    if (category_id) {
+      query = query
+        .join(TABLES.ITEM_CATEGORIES, `${TABLES.ITEMS}.id`, `${TABLES.ITEM_CATEGORIES}.item_id`)
+        .where(`${TABLES.ITEM_CATEGORIES}.category_id`, category_id);
+    }
+
+    if (search) {
+      query = query.where(function() {
+        this.where(`${TABLES.ITEMS}.name`, 'like', `%${search}%`)
+          .orWhere(`${TABLES.ITEMS}.description`, 'like', `%${search}%`);
+      });
+    }
+
+    const books = await query;
+
+    // Add price for requested currency
+    const booksWithPrice = books.map(book => {
+      const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
+      const price = prices[currency] || prices.USD || 0;
+      return {
+        id: book.id,
+        title: book.name,
+        description: book.description,
+        price: price,
+        currency: currency,
+        prices: prices,
+        created_at: book.created_at
+      };
+    });
+
+    // Get categories for each book
+    for (let book of books) {
+      const categories = await db(TABLES.CATEGORIES)
+        .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
+        .where(`${TABLES.ITEM_CATEGORIES}.item_id`, book.id)
+        .select(`${TABLES.CATEGORIES}.id`, `${TABLES.CATEGORIES}.name`);
+      book.categories = categories;
+    }
+
+    res.json({ success: true, data: booksWithPrice });
+  } catch (error) {
+    console.error('Error fetching public books:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch books' });
+  }
+});
+
+// Get single book detail - public
+app.get('/api/public/books/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { currency = 'USD' } = req.query;
+    
+    const book = await db(TABLES.ITEMS)
+      .where(`${TABLES.ITEMS}.id`, id)
+      .where(`${TABLES.ITEMS}.is_active`, true)
+      .select(
+        `${TABLES.ITEMS}.*`
+      )
+      .first();
+
+    if (!book) {
+      return res.status(404).json({ success: false, error: 'Book not found' });
+    }
+
+    const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
+    const price = prices[currency] || prices.USD || 0;
+
+    const categories = await db(TABLES.CATEGORIES)
+      .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
+      .where(`${TABLES.ITEM_CATEGORIES}.item_id`, id)
+      .select(`${TABLES.CATEGORIES}.id`, `${TABLES.CATEGORIES}.name`);
+
+    res.json({ 
+      success: true, 
+      data: {
+        id: book.id,
+        title: book.name,
+        description: book.description,
+        price: price,
+        currency: currency,
+        prices: prices,
+        categories: categories,
+        format: book.file_pdf ? 'PDF' : (book.file_epub ? 'EPUB' : 'Digital'),
+        created_at: book.created_at,
+        updated_at: book.updated_at
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching public book:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch book' });
+  }
+});
+
+// Get all categories - public
+app.get('/api/public/categories', async (req, res) => {
+  try {
+    const categories = await db(TABLES.CATEGORIES)
+      .orderBy('name')
+      .select('id', 'name', 'description', 'color');
+    
+    res.json({ success: true, data: categories });
+  } catch (error) {
+    console.error('Error fetching public categories:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch categories' });
+  }
 });
 
 // ============ ITEMS ENDPOINTS ============
@@ -659,6 +790,398 @@ app.get('/api/users/:userId/library/:bookId/access', async (req, res) => {
   } catch (error) {
     console.error('Error getting book access:', error);
     res.status(500).json({ success: false, error: 'Failed to get book access' });
+  }
+});
+
+// ============ EXTERNAL PURCHASE API (for other apps) ============
+
+// Create purchase order from external app
+// This endpoint allows other applications to create purchase orders
+// No authentication required - but requires API key in header
+app.post('/api/external/purchase', async (req, res) => {
+  try {
+    const { api_key, books, currency = 'USD', customer_email, customer_name, callback_url, metadata } = req.body;
+
+    // Validate API key (you should store valid API keys in database)
+    const validApiKeys = process.env.EXTERNAL_API_KEYS ? process.env.EXTERNAL_API_KEYS.split(',') : [];
+    if (!api_key || !validApiKeys.includes(api_key)) {
+      return res.status(401).json({ success: false, error: 'Invalid or missing API key' });
+    }
+
+    if (!books || !Array.isArray(books) || books.length === 0) {
+      return res.status(400).json({ success: false, error: 'books array is required' });
+    }
+
+    if (!customer_email) {
+      return res.status(400).json({ success: false, error: 'customer_email is required' });
+    }
+
+    // Validate books and calculate totals
+    let subtotal = 0;
+    const orderItems = [];
+
+    for (const item of books) {
+      const book = await db(TABLES.ITEMS).where('id', item.book_id).where('is_active', true).first();
+      if (!book) {
+        return res.status(404).json({ success: false, error: `Book ${item.book_id} not found` });
+      }
+    const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
+      const price = prices[currency] || prices.USD || 0;
+      const quantity = item.quantity || 1;
+      const lineTotal = price * quantity;
+      subtotal += lineTotal;
+      orderItems.push({
+        id: book.id,
+        title: book.name,
+        author: book.author || '',
+        quantity,
+        price,
+        currency,
+        line_total: lineTotal
+      });
+    }
+
+    const tax = subtotal * 0.16; // 16% VAT
+    const total = subtotal + tax;
+
+    // Create or find customer user
+    let customer = await db('ticu_users').where('email', customer_email).first();
+    if (!customer) {
+      const [newCustomer] = await db('ticu_users')
+        .insert({
+          username: customer_email,
+          email: customer_email,
+          first_name: customer_name || 'External',
+          last_name: 'Customer',
+          password_hash: 'external_customer',
+          is_active: true
+        });
+      customer = await db('ticu_users').where('id', newCustomer[0]).first();
+    }
+
+    // Create order
+    const insertResult = await db(TABLES.ORDERS)
+      .insert({
+        user_id: customer.id,
+        currency,
+        subtotal,
+        tax,
+        total,
+        status: 'pending',
+        payment_method: 'external',
+        items: JSON.stringify(orderItems)
+      });
+
+    const orderId = Array.isArray(insertResult) ? insertResult[0] : insertResult;
+    const createdOrder = await db(TABLES.ORDERS).where('id', orderId).first();
+
+    // Add to user library (pending payment)
+    for (const item of orderItems) {
+      await db('ticu_user_library')
+        .insert({
+          user_id: customer.id,
+          book_id: item.id,
+          order_id: orderId,
+          price_paid: item.price,
+          currency: item.currency,
+          can_download: false, // Will be enabled after payment
+          can_read_online: false
+        })
+        .onConflict(['user_id', 'book_id'])
+        .ignore();
+    }
+
+    res.status(201).json({ 
+      success: true, 
+      data: {
+        order_id: createdOrder.id,
+        order_reference: `TICU-${createdOrder.id}`,
+        total: parseFloat(createdOrder.total).toFixed(2),
+        currency: createdOrder.currency,
+        status: createdOrder.status,
+        payment_url: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment/${createdOrder.id}`,
+        callback_url: callback_url || null,
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30 min
+      }
+    });
+  } catch (error) {
+    console.error('Error creating external purchase:', error);
+    res.status(500).json({ success: false, error: 'Failed to create purchase' });
+  }
+});
+
+// Get purchase status for external app
+app.get('/api/external/purchase/:orderId', async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const { api_key } = req.query;
+
+    // Validate API key
+    const validApiKeys = process.env.EXTERNAL_API_KEYS ? process.env.EXTERNAL_API_KEYS.split(',') : [];
+    if (!api_key || !validApiKeys.includes(api_key)) {
+      return res.status(401).json({ success: false, error: 'Invalid or missing API key' });
+    }
+
+    const order = await db('ticu_orders').where('id', orderId).first();
+    if (!order) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+
+    order.items = JSON.parse(order.items || '[]');
+
+    res.json({ 
+      success: true, 
+      data: {
+        order_id: order.id,
+        order_reference: `TICU-${order.id}`,
+        total: parseFloat(order.total).toFixed(2),
+        currency: order.currency,
+        status: order.status,
+        items: order.items,
+        created_at: order.created_at,
+        completed_at: order.completed_at
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching external purchase:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch purchase' });
+  }
+});
+
+// Webhook for external payment notifications
+// External apps can call this to update payment status
+app.post('/api/external/payment/webhook', async (req, res) => {
+  try {
+    const { api_key, order_id, status, payment_reference, amount } = req.body;
+
+    // Validate API key
+    const validApiKeys = process.env.EXTERNAL_API_KEYS ? process.env.EXTERNAL_API_KEYS.split(',') : [];
+    if (!api_key || !validApiKeys.includes(api_key)) {
+      return res.status(401).json({ success: false, error: 'Invalid or missing API key' });
+    }
+
+    if (!order_id || !status) {
+      return res.status(400).json({ success: false, error: 'order_id and status are required' });
+    }
+
+    const validStatuses = ['pending', 'completed', 'failed', 'refunded'];
+    if (!validStatuses.includes(status)) {
+      return res.status(400).json({ success: false, error: 'Invalid status' });
+    }
+
+    const order = await db('ticu_orders').where('id', order_id).first();
+    if (!order) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+
+    // Verify amount if provided
+    if (amount) {
+      const expectedAmount = parseFloat(order.total).toFixed(2);
+      const receivedAmount = parseFloat(amount).toFixed(2);
+      if (expectedAmount !== receivedAmount) {
+        return res.status(400).json({ success: false, error: 'Amount mismatch' });
+      }
+    }
+
+    const updateData = { status, updated_at: new Date() };
+    if (status === 'completed') {
+      updateData.completed_at = new Date();
+    }
+    if (payment_reference) {
+      updateData.payment_reference = payment_reference;
+    }
+
+    await db('ticu_orders').where('id', order_id).update(updateData);
+
+    // If payment completed, enable library access
+    if (status === 'completed') {
+      const items = JSON.parse(order.items || '[]');
+      for (const item of items) {
+        await db('ticu_user_library')
+          .where('order_id', order_id)
+          .where('book_id', item.id)
+          .update({
+            can_download: true,
+            can_read_online: true
+          });
+      }
+    }
+
+    res.json({ success: true, data: { order_id: parseInt(order_id), status } });
+  } catch (error) {
+    console.error('Error processing external payment webhook:', error);
+    res.status(500).json({ success: false, error: 'Failed to process webhook' });
+  }
+});
+
+// ============ PAYFAST PAYMENT ENDPOINTS ============
+
+// Initiate PayFast payment for an order
+app.post('/api/payments/payfast/initiate', async (req, res) => {
+  try {
+    const { order_id, return_url, cancel_url } = req.body;
+    
+    if (!order_id) {
+      return res.status(400).json({ success: false, error: 'order_id is required' });
+    }
+
+    const order = await db('ticu_orders').where('id', order_id).first();
+    if (!order) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+
+    const user = await db('ticu_users').where('id', order.user_id).first();
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User not found' });
+    }
+
+    // Default URLs
+    const baseUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+    const finalReturnUrl = return_url || `${baseUrl}/payment/success?order_id=${order.id}`;
+    const finalCancelUrl = cancel_url || `${baseUrl}/payment/cancel?order_id=${order.id}`;
+    const notifyUrl = `${process.env.BACKEND_URL || 'http://localhost:3002'}/api/payments/payfast/notify`;
+
+    // Check if PayFast is configured
+    if (!process.env.PAYFAST_MERCHANT_ID || !process.env.PAYFAST_MERCHANT_KEY) {
+      return res.status(503).json({ 
+        success: false, 
+        error: 'PayFast not configured. Please set PAYFAST_MERCHANT_ID and PAYFAST_MERCHANT_KEY.' 
+      });
+    }
+
+    // Create payment form data
+    const formData = payfast.createPaymentForm(order, user, finalReturnUrl, notifyUrl, finalCancelUrl);
+    const formHtml = payfast.generatePaymentFormHtml(formData);
+
+    res.json({ 
+      success: true, 
+      data: {
+        form_html: formHtml,
+        action_url: payfast.baseUrl + '/eng/process',
+        form_data: formData
+      }
+    });
+  } catch (error) {
+    console.error('Error initiating PayFast payment:', error);
+    res.status(500).json({ success: false, error: 'Failed to initiate payment' });
+  }
+});
+
+// PayFast ITN (Instant Transaction Notification) - Webhook
+app.post('/api/payments/payfast/notify', async (req, res) => {
+  try {
+    const pfData = req.body;
+    
+    console.log('PayFast ITN received:', pfData);
+
+    // Verify signature
+    if (!payfast.verifyNotification(pfData)) {
+      console.warn('PayFast notification signature verification failed');
+      return res.status(400).send('Invalid signature');
+    }
+
+    // Validate with PayFast server (ITN validation)
+    const isValid = await payfast.validateITN(pfData);
+    if (!isValid) {
+      console.warn('PayFast ITN validation failed');
+      return res.status(400).send('ITN validation failed');
+    }
+
+    const { m_payment_id, payment_status, pf_payment_id, amount_gross, payment_data } = pfData;
+    const orderId = parseInt(m_payment_id);
+
+    if (!orderId) {
+      console.warn('Invalid order ID in PayFast notification');
+      return res.status(400).send('Invalid order ID');
+    }
+
+    const order = await db('ticu_orders').where('id', orderId).first();
+    if (!order) {
+      console.warn(`Order ${orderId} not found for PayFast notification`);
+      return res.status(404).send('Order not found');
+    }
+
+    // Verify amount matches
+    const expectedAmount = parseFloat(order.total).toFixed(2);
+    const receivedAmount = parseFloat(amount_gross).toFixed(2);
+    if (expectedAmount !== receivedAmount) {
+      console.warn(`Amount mismatch: expected ${expectedAmount}, received ${receivedAmount}`);
+      return res.status(400).send('Amount mismatch');
+    }
+
+    // Update order based on payment status
+    let newStatus;
+    switch (payment_status) {
+      case 'COMPLETE':
+        newStatus = 'completed';
+        break;
+      case 'FAILED':
+      case 'CANCELLED':
+        newStatus = 'failed';
+        break;
+      case 'PENDING':
+        newStatus = 'pending';
+        break;
+      default:
+        newStatus = 'pending';
+    }
+
+    const updateData = {
+      status: newStatus,
+      payment_reference: pf_payment_id,
+      updated_at: new Date()
+    };
+
+    if (newStatus === 'completed') {
+      updateData.completed_at = new Date();
+    }
+
+    await db('ticu_orders').where('id', orderId).update(updateData);
+
+    // If payment completed, add items to user library
+    if (newStatus === 'completed') {
+      const items = JSON.parse(order.items || '[]');
+      for (const item of items) {
+        await db('ticu_user_library')
+          .insert({
+            user_id: order.user_id,
+            book_id: item.id,
+            order_id: order.id,
+            price_paid: item.price,
+            currency: order.currency,
+            can_download: true,
+            can_read_online: true
+          })
+          .onConflict(['user_id', 'book_id'])
+          .ignore();
+      }
+    }
+
+    // Respond with 200 OK to acknowledge receipt
+    res.status(200).send('OK');
+  } catch (error) {
+    console.error('PayFast notification error:', error);
+    res.status(500).send('Server error');
+  }
+});
+
+// Payment return page (user redirected back from PayFast)
+app.get('/api/payments/payfast/return', async (req, res) => {
+  try {
+    const { order_id, payment_status } = req.query;
+    
+    const baseUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+    
+    if (payment_status === 'COMPLETE') {
+      return res.redirect(`${baseUrl}/payment/success?order_id=${order_id}&status=completed`);
+    } else if (payment_status === 'CANCELLED') {
+      return res.redirect(`${baseUrl}/payment/cancel?order_id=${order_id}&status=cancelled`);
+    } else {
+      return res.redirect(`${baseUrl}/payment/pending?order_id=${order_id}&status=pending`);
+    }
+  } catch (error) {
+    console.error('Payment return error:', error);
+    res.redirect(`${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment/error`);
   }
 });
 
