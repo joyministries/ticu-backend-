@@ -3,9 +3,13 @@ const express = require('express');
 const cors = require('cors');
 const knex = require('knex');
 const knexConfig = require('./knexfile');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
+const JWT_SECRET = process.env.JWT_SECRET || 'ticu-secret-key-change-in-production';
+const JWT_EXPIRES_IN = '7d';
 
 // Initialize Knex
 const db = knex(knexConfig[process.env.NODE_ENV || 'development']);
@@ -454,6 +458,165 @@ app.post('/api/users', async (req, res) => {
     }
     console.error('Error creating user:', error);
     res.status(500).json({ success: false, error: 'Failed to create user' });
+  }
+});
+
+
+// ============ AUTH ENDPOINTS ============
+
+// Register new user
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { username, email, password, first_name, last_name } = req.body;
+
+    if (!username || !email || !password) {
+      return res.status(400).json({ success: false, error: 'Username, email, and password are required' });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({ success: false, error: 'Password must be at least 6 characters' });
+    }
+
+    // Check if user exists
+    const existingUser = await db(TABLES.USERS)
+      .where('email', email)
+      .orWhere('username', username)
+      .first();
+
+    if (existingUser) {
+      return res.status(409).json({ success: false, error: 'Username or email already exists' });
+    }
+
+    // Hash password
+    const password_hash = await bcrypt.hash(password, 10);
+
+    // Create user
+    const insertResult = await db(TABLES.USERS)
+      .insert({
+        username,
+        email,
+        password_hash,
+        first_name: first_name || '',
+        last_name: last_name || '',
+        is_active: true
+      });
+    
+    const userId = Array.isArray(insertResult) ? insertResult[0] : insertResult;
+    const user = await db(TABLES.USERS)
+      .where('id', userId)
+      .select('id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'created_at')
+      .first();
+
+    // Generate JWT token
+    const token = jwt.sign(
+      { userId: user.id, email: user.email, username: user.username },
+      JWT_SECRET,
+      { expiresIn: JWT_EXPIRES_IN }
+    );
+
+    res.status(201).json({ 
+      success: true, 
+      data: { 
+        user: {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          first_name: user.first_name,
+          last_name: user.last_name
+        },
+        token 
+      }
+    });
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, error: 'Username or email already exists' });
+    }
+    console.error('Error registering user:', error);
+    res.status(500).json({ success: false, error: 'Failed to register user' });
+  }
+});
+
+// Login user
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({ success: false, error: 'Email and password are required' });
+    }
+
+    // Find user by email
+    const user = await db(TABLES.USERS)
+      .where('email', email)
+      .first();
+
+    if (!user) {
+      return res.status(401).json({ success: false, error: 'Invalid email or password' });
+    }
+
+    // Check password
+    const validPassword = await bcrypt.compare(password, user.password_hash);
+    if (!validPassword) {
+      return res.status(401).json({ success: false, error: 'Invalid email or password' });
+    }
+
+    if (!user.is_active) {
+      return res.status(403).json({ success: false, error: 'Account is deactivated' });
+    }
+
+    // Generate JWT token
+    const token = jwt.sign(
+      { userId: user.id, email: user.email, username: user.username },
+      JWT_SECRET,
+      { expiresIn: JWT_EXPIRES_IN }
+    );
+
+    res.json({ 
+      success: true, 
+      data: { 
+        user: {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          first_name: user.first_name,
+          last_name: user.last_name
+        },
+        token 
+      }
+    });
+  } catch (error) {
+    console.error('Error logging in:', error);
+    res.status(500).json({ success: false, error: 'Failed to login' });
+  }
+});
+
+// Get current user profile (protected route)
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ success: false, error: 'No token provided' });
+    }
+
+    const token = authHeader.split(' ')[1];
+    const decoded = jwt.verify(token, JWT_SECRET);
+
+    const user = await db(TABLES.USERS)
+      .where('id', decoded.userId)
+      .select('id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'created_at')
+      .first();
+
+    if (!user) {
+      return res.status(404).json({ success: false, error: 'User not found' });
+    }
+
+    res.json({ success: true, data: user });
+  } catch (error) {
+    if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') {
+      return res.status(401).json({ success: false, error: 'Invalid or expired token' });
+    }
+    console.error('Error getting user profile:', error);
+    res.status(500).json({ success: false, error: 'Failed to get profile' });
   }
 });
 
