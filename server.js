@@ -29,7 +29,14 @@ const TABLES = {
 
 // Middleware
 app.use(cors({
-  origin: ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5500', 'http://127.0.0.1:5500'],
+  origin: [
+    'http://localhost:3000', 
+    'http://127.0.0.1:3000', 
+    'http://localhost:5500', 
+    'http://127.0.0.1:5500',
+    'https://ticu-frontend.vercel.app',
+    'https://ticu.vercel.app'
+  ],
   credentials: true
 }));
 app.use(express.json());
@@ -109,7 +116,7 @@ app.get('/api/public/books', async (req, res) => {
 
     const books = await query;
 
-    // Add price for requested currency
+    // Add price for requested currency and include all needed fields
     const booksWithPrice = books.map(book => {
       const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
       const price = prices[currency] || prices.USD || 0;
@@ -117,15 +124,29 @@ app.get('/api/public/books', async (req, res) => {
         id: book.id,
         title: book.name,
         description: book.description,
+        short_description: book.short_description,
         price: price,
         currency: currency,
         prices: prices,
-        created_at: book.created_at
+        author: book.author,
+        file_path: book.file_path,
+        cover_path: book.cover_path,
+        format: book.format,
+        category_id: book.category_id,
+        is_active: book.is_active,
+        is_featured: book.is_featured,
+        is_free: book.is_free,
+        isbn: book.isbn,
+        page_count: book.page_count,
+        language: book.language,
+        file_size_mb: book.file_size_mb,
+        created_at: book.created_at,
+        updated_at: book.updated_at,
       };
     });
 
     // Get categories for each book
-    for (let book of books) {
+    for (let book of booksWithPrice) {
       const categories = await db(TABLES.CATEGORIES)
         .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
         .where(`${TABLES.ITEM_CATEGORIES}.item_id`, book.id)
