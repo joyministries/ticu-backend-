@@ -8,6 +8,7 @@ const bcrypt = require('bcryptjs');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -45,22 +46,34 @@ app.use(cors({
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// ---- Local file uploads (covers / ebook files) ----
-// Persisted to disk for local/dev. On Vercel the filesystem is ephemeral, so the
-// admin can also paste an external URL instead of uploading.
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
-if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+// ---- File uploads (covers / ebook files) ----
+// Locally, files persist in ./uploads (gitignored). On Vercel the deployment
+// bundle is read-only and the filesystem is ephemeral, so we must not create
+// directories under __dirname at startup (that throws EROFS and crashes every
+// request). There we keep anything in the OS temp dir, and the admin should use
+// a public URL for persistent files.
+const IS_VERCEL = !!process.env.VERCEL;
+const UPLOAD_DIR = IS_VERCEL ? path.join(os.tmpdir(), 'ticu-uploads') : path.join(__dirname, 'uploads');
+
+try {
+  if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+} catch (err) {
+  // Never crash at module load if the filesystem is read-only.
+  console.warn('[uploads] directory unavailable:', err.message);
+}
 app.use('/uploads', express.static(UPLOAD_DIR));
 
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
-    filename: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase();
-      const base = path.basename(file.originalname, ext).replace(/[^a-z0-9\-_]/gi, '-').slice(0, 60);
-      cb(null, `${Date.now()}-${base || 'file'}${ext}`);
-    },
-  }),
+  storage: IS_VERCEL
+    ? multer.memoryStorage()
+    : multer.diskStorage({
+        destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
+        filename: (_req, file, cb) => {
+          const ext = path.extname(file.originalname).toLowerCase();
+          const base = path.basename(file.originalname, ext).replace(/[^a-z0-9\-_]/gi, '-').slice(0, 60);
+          cb(null, `${Date.now()}-${base || 'file'}${ext}`);
+        },
+      }),
   limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB
 });
 
@@ -795,6 +808,14 @@ app.delete('/api/categories/:id', requireAdmin, async (req, res) => {
 app.post('/api/admin/upload', requireAdmin, upload.single('file'), (req, res) => {
   if (!req.file) {
     return res.status(400).json({ success: false, error: 'No file uploaded' });
+  }
+  if (IS_VERCEL) {
+    // Vercel's filesystem is ephemeral and per-instance, so an uploaded file
+    // cannot be served reliably later. Fail loudly instead of storing a dead URL.
+    return res.status(501).json({
+      success: false,
+      error: 'File uploads are not persistent on Vercel. Paste a public image/file URL instead.',
+    });
   }
   res.status(201).json({
     success: true,
