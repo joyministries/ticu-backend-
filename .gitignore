@@ -8,6 +8,9 @@ node_modules/
 .env.vercel
 vercel-env.txt
 
+# User-uploaded files (runtime data, created by the server)
+uploads/
+
 # Logs
 logs
 *.log

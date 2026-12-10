@@ -5,6 +5,9 @@ const knex = require('knex');
 const knexConfig = require('./knexfile');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -27,6 +30,13 @@ const TABLES = {
   USER_LIBRARY: 'ticu_user_library'
 };
 
+// Parse a JSON column that MySQL may hand back as a string.
+function safeJson(value) {
+  if (value == null) return {};
+  if (typeof value === 'object') return value;
+  try { return JSON.parse(value); } catch { return {}; }
+}
+
 // Middleware
 app.use(cors({
   origin: true, // Allow all origins
@@ -34,6 +44,44 @@ app.use(cors({
 }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+
+// ---- Local file uploads (covers / ebook files) ----
+// Persisted to disk for local/dev. On Vercel the filesystem is ephemeral, so the
+// admin can also paste an external URL instead of uploading.
+const UPLOAD_DIR = path.join(__dirname, 'uploads');
+if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+app.use('/uploads', express.static(UPLOAD_DIR));
+
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      const base = path.basename(file.originalname, ext).replace(/[^a-z0-9\-_]/gi, '-').slice(0, 60);
+      cb(null, `${Date.now()}-${base || 'file'}${ext}`);
+    },
+  }),
+  limits: { fileSize: 50 * 1024 * 1024 }, // 50 MB
+});
+
+// Require a valid JWT whose user has the admin role.
+async function requireAdmin(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+    const user = await db(TABLES.USERS).where('id', decoded.userId).first();
+    if (!user || user.role !== 'admin') {
+      return res.status(403).json({ success: false, error: 'Admin access required' });
+    }
+    req.user = user;
+    next();
+  } catch (error) {
+    return res.status(401).json({ success: false, error: 'Invalid or expired token' });
+  }
+}
 
 // Health check endpoint
 app.get('/api/health', async (req, res) => {
@@ -87,8 +135,22 @@ app.get('/api/public/books', async (req, res) => {
         `${TABLES.ITEMS}.id`,
         `${TABLES.ITEMS}.name`,
         `${TABLES.ITEMS}.description`,
+        `${TABLES.ITEMS}.short_description`,
         `${TABLES.ITEMS}.prices`,
-        `${TABLES.ITEMS}.created_at`
+        `${TABLES.ITEMS}.author`,
+        `${TABLES.ITEMS}.cover_path`,
+        `${TABLES.ITEMS}.file_path`,
+        `${TABLES.ITEMS}.format`,
+        `${TABLES.ITEMS}.category_id`,
+        `${TABLES.ITEMS}.is_active`,
+        `${TABLES.ITEMS}.is_featured`,
+        `${TABLES.ITEMS}.is_free`,
+        `${TABLES.ITEMS}.isbn`,
+        `${TABLES.ITEMS}.page_count`,
+        `${TABLES.ITEMS}.language`,
+        `${TABLES.ITEMS}.file_size_mb`,
+        `${TABLES.ITEMS}.created_at`,
+        `${TABLES.ITEMS}.updated_at`
       )
       .orderBy(`${TABLES.ITEMS}.created_at`, 'desc')
       .limit(parseInt(limit))
@@ -504,7 +566,7 @@ app.post('/api/auth/register', async (req, res) => {
     // Hash password
     const password_hash = await bcrypt.hash(password, 10);
 
-    // Create user
+    // Create user (public registration always creates a regular "user")
     const insertResult = await db(TABLES.USERS)
       .insert({
         username,
@@ -512,18 +574,19 @@ app.post('/api/auth/register', async (req, res) => {
         password_hash,
         first_name: first_name || '',
         last_name: last_name || '',
-        is_active: true
+        is_active: true,
+        role: 'user'
       });
     
     const userId = Array.isArray(insertResult) ? insertResult[0] : insertResult;
     const user = await db(TABLES.USERS)
       .where('id', userId)
-      .select('id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'created_at')
+      .select('id', 'username', 'email', 'first_name', 'last_name', 'role', 'is_active', 'created_at')
       .first();
 
     // Generate JWT token
     const token = jwt.sign(
-      { userId: user.id, email: user.email, username: user.username },
+      { userId: user.id, email: user.email, username: user.username, role: user.role },
       JWT_SECRET,
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -536,7 +599,8 @@ app.post('/api/auth/register', async (req, res) => {
           username: user.username,
           email: user.email,
           first_name: user.first_name,
-          last_name: user.last_name
+          last_name: user.last_name,
+          role: user.role || 'user'
         },
         token 
       }
@@ -580,7 +644,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     // Generate JWT token
     const token = jwt.sign(
-      { userId: user.id, email: user.email, username: user.username },
+      { userId: user.id, email: user.email, username: user.username, role: user.role },
       JWT_SECRET,
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -593,7 +657,8 @@ app.post('/api/auth/login', async (req, res) => {
           username: user.username,
           email: user.email,
           first_name: user.first_name,
-          last_name: user.last_name
+          last_name: user.last_name,
+          role: user.role || 'user'
         },
         token 
       }
@@ -617,7 +682,7 @@ app.get('/api/auth/me', async (req, res) => {
 
     const user = await db(TABLES.USERS)
       .where('id', decoded.userId)
-      .select('id', 'username', 'email', 'first_name', 'last_name', 'is_active', 'created_at')
+      .select('id', 'username', 'email', 'first_name', 'last_name', 'role', 'is_active', 'created_at')
       .first();
 
     if (!user) {
@@ -648,16 +713,23 @@ app.get('/api/categories', async (req, res) => {
 });
 
 // Create category
-app.post('/api/categories', async (req, res) => {
+app.post('/api/categories', requireAdmin, async (req, res) => {
   try {
-    const { name, description, color } = req.body;
+    const { name, description, color, type, icon, sort_order } = req.body;
 
     if (!name) {
       return res.status(400).json({ success: false, error: 'Name is required' });
     }
 
     const [category] = await db(TABLES.CATEGORIES)
-      .insert({ name, description, color })
+      .insert({
+        name,
+        description: description || null,
+        color: color || null,
+        type: type || 'general',
+        icon: icon || null,
+        sort_order: sort_order || 0,
+      })
       .returning('*');
 
     res.status(201).json({ success: true, data: category });
@@ -667,6 +739,201 @@ app.post('/api/categories', async (req, res) => {
     }
     console.error('Error creating category:', error);
     res.status(500).json({ success: false, error: 'Failed to create category' });
+  }
+});
+
+// Update category
+app.put('/api/categories/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, color, type, icon, sort_order } = req.body;
+
+    const existing = await db(TABLES.CATEGORIES).where('id', id).first();
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Category not found' });
+    }
+
+    await db(TABLES.CATEGORIES).where('id', id).update({
+      name: name ?? existing.name,
+      description: description ?? existing.description,
+      color: color ?? existing.color,
+      type: type ?? existing.type,
+      icon: icon ?? existing.icon,
+      sort_order: sort_order ?? existing.sort_order,
+      updated_at: new Date(),
+    });
+
+    const category = await db(TABLES.CATEGORIES).where('id', id).first();
+    res.json({ success: true, data: category });
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, error: 'Category name already exists' });
+    }
+    console.error('Error updating category:', error);
+    res.status(500).json({ success: false, error: 'Failed to update category' });
+  }
+});
+
+// Delete category
+app.delete('/api/categories/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const deleted = await db(TABLES.CATEGORIES).where('id', id).del();
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Category not found' });
+    }
+    res.json({ success: true, message: `Category ${id} deleted` });
+  } catch (error) {
+    console.error('Error deleting category:', error);
+    res.status(500).json({ success: false, error: 'Failed to delete category' });
+  }
+});
+
+// ============ BOOK (ADMIN) ENDPOINTS ============
+
+// Upload a cover image or ebook file (multipart). Returns a servable URL path.
+app.post('/api/admin/upload', requireAdmin, upload.single('file'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ success: false, error: 'No file uploaded' });
+  }
+  res.status(201).json({
+    success: true,
+    data: { url: `/uploads/${req.file.filename}`, filename: req.file.filename, size: req.file.size },
+  });
+});
+
+// List all books (admin view: includes inactive + full fields)
+app.get('/api/books', requireAdmin, async (req, res) => {
+  try {
+    const books = await db(TABLES.ITEMS).orderBy('created_at', 'desc');
+    const withCats = [];
+    for (const b of books) {
+      const prices = typeof b.prices === 'string' ? safeJson(b.prices) : (b.prices || {});
+      const categories = await db(TABLES.CATEGORIES)
+        .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
+        .where(`${TABLES.ITEM_CATEGORIES}.item_id`, b.id)
+        .select(`${TABLES.CATEGORIES}.id`, `${TABLES.CATEGORIES}.name`);
+      withCats.push({ ...b, prices, categories });
+    }
+    res.json({ success: true, data: withCats });
+  } catch (error) {
+    console.error('Error listing books:', error);
+    res.status(500).json({ success: false, error: 'Failed to list books' });
+  }
+});
+
+// Create book
+app.post('/api/books', requireAdmin, async (req, res) => {
+  try {
+    const {
+      name, description, short_description, author, prices, cover_path, file_path,
+      format, category_id, isbn, page_count, language, is_featured, is_free,
+      file_size_mb, is_active = true, category_ids,
+    } = req.body;
+
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Title (name) is required' });
+    }
+
+    const payload = {
+      name,
+      description: description || null,
+      short_description: short_description || null,
+      author: author || null,
+      prices: JSON.stringify(prices || {}),
+      cover_path: cover_path || null,
+      file_path: file_path || null,
+      format: format || null,
+      category_id: category_id || null,
+      isbn: isbn || null,
+      page_count: page_count || null,
+      language: language || 'en',
+      is_featured: !!is_featured,
+      is_free: !!is_free,
+      file_size_mb: file_size_mb || null,
+      is_active: is_active !== false,
+      user_id: req.user.id,
+    };
+
+    const [insertId] = await db(TABLES.ITEMS).insert(payload);
+    const bookId = insertId;
+
+    // Link categories (prefer explicit category_ids, else the single category_id)
+    const ids = Array.isArray(category_ids) && category_ids.length
+      ? category_ids
+      : (category_id ? [category_id] : []);
+    const uniqueIds = [...new Set(ids.map(Number).filter(Boolean))];
+    if (uniqueIds.length) {
+      await db(TABLES.ITEM_CATEGORIES).insert(
+        uniqueIds.map((cid) => ({ item_id: bookId, category_id: cid }))
+      );
+    }
+
+    const book = await db(TABLES.ITEMS).where('id', bookId).first();
+    book.prices = typeof book.prices === 'string' ? safeJson(book.prices) : (book.prices || {});
+    res.status(201).json({ success: true, data: book });
+  } catch (error) {
+    console.error('Error creating book:', error);
+    res.status(500).json({ success: false, error: 'Failed to create book' });
+  }
+});
+
+// Update book
+app.put('/api/books/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = await db(TABLES.ITEMS).where('id', id).first();
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Book not found' });
+    }
+
+    const b = req.body;
+    const update = {};
+    const strFields = ['name', 'description', 'short_description', 'author', 'cover_path', 'file_path', 'format', 'isbn', 'language'];
+    for (const f of strFields) if (b[f] !== undefined) update[f] = b[f] || null;
+    if (b.category_id !== undefined) update.category_id = b.category_id || null;
+    if (b.page_count !== undefined) update.page_count = b.page_count || null;
+    if (b.file_size_mb !== undefined) update.file_size_mb = b.file_size_mb || null;
+    if (b.prices !== undefined) update.prices = JSON.stringify(b.prices || {});
+    if (b.is_featured !== undefined) update.is_featured = !!b.is_featured;
+    if (b.is_free !== undefined) update.is_free = !!b.is_free;
+    if (b.is_active !== undefined) update.is_active = !!b.is_active;
+    update.updated_at = new Date();
+
+    await db(TABLES.ITEMS).where('id', id).update(update);
+
+    if (b.category_ids !== undefined || b.category_id !== undefined) {
+      const ids = Array.isArray(b.category_ids) && b.category_ids.length
+        ? b.category_ids
+        : (b.category_id ? [b.category_id] : []);
+      const uniqueIds = [...new Set(ids.map(Number).filter(Boolean))];
+      await db(TABLES.ITEM_CATEGORIES).where('item_id', id).del();
+      if (uniqueIds.length) {
+        await db(TABLES.ITEM_CATEGORIES).insert(uniqueIds.map((cid) => ({ item_id: Number(id), category_id: cid })));
+      }
+    }
+
+    const book = await db(TABLES.ITEMS).where('id', id).first();
+    book.prices = typeof book.prices === 'string' ? safeJson(book.prices) : (book.prices || {});
+    res.json({ success: true, data: book });
+  } catch (error) {
+    console.error('Error updating book:', error);
+    res.status(500).json({ success: false, error: 'Failed to update book' });
+  }
+});
+
+// Delete book
+app.delete('/api/books/:id', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const deleted = await db(TABLES.ITEMS).where('id', id).del();
+    if (!deleted) {
+      return res.status(404).json({ success: false, error: 'Book not found' });
+    }
+    res.json({ success: true, message: `Book ${id} deleted` });
+  } catch (error) {
+    console.error('Error deleting book:', error);
+    res.status(500).json({ success: false, error: 'Failed to delete book' });
   }
 });
 

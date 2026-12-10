@@ -9,6 +9,7 @@
     "db:migrate": "knex migrate:latest",
     "db:rollback": "knex migrate:rollback",
     "db:seed": "knex seed:run",
+    "db:ensure-admin": "node scripts/ensure-admin.js",
     "db:make": "knex migrate:make",
     "db:reset": "npm run db:rollback && npm run db:migrate && npm run db:seed"
   },
@@ -21,6 +22,7 @@
     "express": "^4.18.2",
     "jsonwebtoken": "^9.0.3",
     "knex": "^3.1.0",
+    "multer": "^2.5.0",
     "mysql2": "^3.6.5"
   },
   "devDependencies": {
