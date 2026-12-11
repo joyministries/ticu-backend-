@@ -213,15 +213,31 @@ app.get('/api/public/books', async (req, res) => {
       };
     });
 
-    // Get categories for each book
-    for (let book of booksWithPrice) {
-      const categories = await db(TABLES.CATEGORIES)
-        .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
-        .where(`${TABLES.ITEM_CATEGORIES}.item_id`, book.id)
-        .select(`${TABLES.CATEGORIES}.id`, `${TABLES.CATEGORIES}.name`);
-      book.categories = categories;
+    // Batch-load categories for every book in a single query. The previous
+    // per-book query (N+1) took several seconds against the remote database.
+    const itemIds = booksWithPrice.map((b) => b.id);
+    const categoryRows = itemIds.length
+      ? await db(TABLES.CATEGORIES)
+          .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
+          .whereIn(`${TABLES.ITEM_CATEGORIES}.item_id`, itemIds)
+          .select(
+            `${TABLES.ITEM_CATEGORIES}.item_id as item_id`,
+            `${TABLES.CATEGORIES}.id as id`,
+            `${TABLES.CATEGORIES}.name as name`
+          )
+      : [];
+
+    const categoriesByItem = new Map();
+    for (const row of categoryRows) {
+      const list = categoriesByItem.get(row.item_id) || [];
+      list.push({ id: row.id, name: row.name });
+      categoriesByItem.set(row.item_id, list);
+    }
+    for (const book of booksWithPrice) {
+      book.categories = categoriesByItem.get(book.id) || [];
     }
 
+    res.set('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
     res.json({ success: true, data: booksWithPrice });
   } catch (error) {
     console.error('Error fetching public books:', error);
@@ -282,7 +298,8 @@ app.get('/api/public/categories', async (req, res) => {
     const categories = await db(TABLES.CATEGORIES)
       .orderBy('name')
       .select('id', 'name', 'description', 'color');
-    
+
+    res.set('Cache-Control', 'public, max-age=60, s-maxage=300, stale-while-revalidate=600');
     res.json({ success: true, data: categories });
   } catch (error) {
     console.error('Error fetching public categories:', error);
