@@ -31,6 +31,26 @@ const TABLES = {
   USER_LIBRARY: 'ticu_user_library'
 };
 
+// Public origins used to convert stored relative media paths into absolute URLs
+// for external API consumers. Book covers live in the frontend's public folder;
+// locally uploaded files (dev only) are served by this API.
+const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://ticu-frontend.vercel.app').replace(/\/+$/, '');
+const PUBLIC_API_ORIGIN = (process.env.PUBLIC_API_ORIGIN || 'https://ticu-backend.vercel.app').replace(/\/+$/, '');
+
+// Turn a stored cover/media path into an absolute URL an external app can load.
+// Absolute URLs are returned untouched. Legacy seed data used /ebooks/covers/…
+// while the files are actually served from /covers/…
+function absoluteMediaUrl(value) {
+  if (!value) return null;
+  if (/^(?:https?:)?\/\//i.test(value) || /^(?:data|blob):/i.test(value)) return value;
+  let p = value.startsWith('/ebooks/covers/')
+    ? value.replace('/ebooks/covers/', '/covers/')
+    : value;
+  if (!p.startsWith('/')) p = `/${p}`;
+  if (p.startsWith('/uploads/')) return `${PUBLIC_API_ORIGIN}${p}`;
+  return `${FRONTEND_URL}${p}`;
+}
+
 // Parse a JSON column that MySQL may hand back as a string.
 function safeJson(value) {
   if (value == null) return {};
@@ -188,6 +208,7 @@ app.get('/api/public/books', async (req, res) => {
     const booksWithPrice = books.map(book => {
       const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
       const price = prices[currency] || prices.USD || 0;
+      const coverUrl = absoluteMediaUrl(book.cover_path);
       return {
         id: book.id,
         title: book.name,
@@ -198,7 +219,8 @@ app.get('/api/public/books', async (req, res) => {
         prices: prices,
         author: book.author,
         file_path: book.file_path,
-        cover_path: book.cover_path,
+        cover_path: coverUrl,
+        cover_url: coverUrl,
         format: book.format,
         category_id: book.category_id,
         is_active: book.is_active,
@@ -271,17 +293,29 @@ app.get('/api/public/books/:id', async (req, res) => {
       .where(`${TABLES.ITEM_CATEGORIES}.item_id`, id)
       .select(`${TABLES.CATEGORIES}.id`, `${TABLES.CATEGORIES}.name`);
 
+    const coverUrl = absoluteMediaUrl(book.cover_path);
+
     res.json({ 
       success: true, 
       data: {
         id: book.id,
         title: book.name,
         description: book.description,
+        short_description: book.short_description,
+        author: book.author,
         price: price,
         currency: currency,
         prices: prices,
         categories: categories,
-        format: book.file_pdf ? 'PDF' : (book.file_epub ? 'EPUB' : 'Digital'),
+        cover_path: coverUrl,
+        cover_url: coverUrl,
+        file_path: book.file_path,
+        format: book.format || (book.file_pdf ? 'PDF' : (book.file_epub ? 'EPUB' : 'Digital')),
+        isbn: book.isbn,
+        page_count: book.page_count,
+        language: book.language,
+        file_size_mb: book.file_size_mb,
+        is_free: book.is_free,
         created_at: book.created_at,
         updated_at: book.updated_at
       }
@@ -343,6 +377,8 @@ app.get('/api/items', async (req, res) => {
         .where(`${TABLES.ITEM_CATEGORIES}.item_id`, item.id)
         .select(`${TABLES.CATEGORIES}.*`);
       item.categories = categories;
+      item.cover_path = absoluteMediaUrl(item.cover_path);
+      item.cover_url = item.cover_path;
     }
 
     res.json({ success: true, data: items });
@@ -377,6 +413,8 @@ app.get('/api/items/:id', async (req, res) => {
       .select(`${TABLES.CATEGORIES}.*`);
     
     item.categories = categories;
+    item.cover_path = absoluteMediaUrl(item.cover_path);
+    item.cover_url = item.cover_path;
 
     res.json({ success: true, data: item });
   } catch (error) {
