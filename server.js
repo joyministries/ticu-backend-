@@ -34,7 +34,9 @@ const TABLES = {
 // Public origins used to convert stored relative media paths into absolute URLs
 // for external API consumers. Book covers live in the frontend's public folder;
 // locally uploaded files (dev only) are served by this API.
-const FRONTEND_URL = (process.env.FRONTEND_URL || 'https://ticu-frontend.vercel.app').replace(/\/+$/, '');
+// Public origin that serves the storefront's static assets (public/covers).
+// Kept separate from FRONTEND_URL so a bad/missing app URL can't break images.
+const ASSET_BASE_URL = (process.env.ASSET_BASE_URL || 'https://ticu-frontend.vercel.app').replace(/\/+$/, '');
 const PUBLIC_API_ORIGIN = (process.env.PUBLIC_API_ORIGIN || 'https://ticu-backend.vercel.app').replace(/\/+$/, '');
 
 // Turn a stored cover/media path into an absolute URL an external app can load.
@@ -48,7 +50,7 @@ function absoluteMediaUrl(value) {
     : value;
   if (!p.startsWith('/')) p = `/${p}`;
   if (p.startsWith('/uploads/')) return `${PUBLIC_API_ORIGIN}${p}`;
-  return `${FRONTEND_URL}${p}`;
+  return `${ASSET_BASE_URL}${p}`;
 }
 
 // Parse a JSON column that MySQL may hand back as a string.
