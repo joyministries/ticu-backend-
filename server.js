@@ -39,6 +39,19 @@ const TABLES = {
 const ASSET_BASE_URL = (process.env.ASSET_BASE_URL || 'https://ticu-frontend.vercel.app').replace(/\/+$/, '');
 const PUBLIC_API_ORIGIN = (process.env.PUBLIC_API_ORIGIN || 'https://ticu-backend.vercel.app').replace(/\/+$/, '');
 
+function encodePathSegments(p) {
+  return p
+    .split('/')
+    .map((segment) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(segment));
+      } catch {
+        return encodeURIComponent(segment);
+      }
+    })
+    .join('/');
+}
+
 // Turn a stored cover/media path into an absolute URL an external app can load.
 // Absolute URLs are returned untouched. Legacy seed data used /ebooks/covers/…
 // while the files are actually served from /covers/…
@@ -49,8 +62,9 @@ function absoluteMediaUrl(value) {
     ? value.replace('/ebooks/covers/', '/covers/')
     : value;
   if (!p.startsWith('/')) p = `/${p}`;
-  if (p.startsWith('/uploads/')) return `${PUBLIC_API_ORIGIN}${p}`;
-  return `${ASSET_BASE_URL}${p}`;
+  const encoded = encodePathSegments(p);
+  if (p.startsWith('/uploads/')) return `${PUBLIC_API_ORIGIN}${encoded}`;
+  return `${ASSET_BASE_URL}${encoded}`;
 }
 
 // Parse a JSON column that MySQL may hand back as a string.
