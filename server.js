@@ -1071,8 +1071,8 @@ app.post('/api/orders', async (req, res) => {
       });
     }
 
-    const tax = subtotal * 0.16; // 16% VAT
-    const total = subtotal + tax;
+    const tax = 0;
+    const total = subtotal;
 
     // Create order
     const insertResult = await db(TABLES.ORDERS)
@@ -1377,8 +1377,8 @@ app.post('/api/external/purchase', async (req, res) => {
       });
     }
 
-    const tax = subtotal * 0.16; // 16% VAT
-    const total = subtotal + tax;
+    const tax = 0;
+    const total = subtotal;
 
     // Create or find customer user
     let customer = await db('ticu_users').where('email', customer_email).first();
