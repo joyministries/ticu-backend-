@@ -1359,6 +1359,45 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
   }
 });
 
+// Cancel a pending order (buyer or admin). Deliberately narrow: a completed
+// order must be refunded, not cancelled, so its library access is untouched.
+app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
+  try {
+    const order = await db(TABLES.ORDERS).where('id', req.params.id).first();
+    if (!order) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+    if (!isSelfOrAdmin(req, order.user_id)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this order' });
+    }
+    if (String(order.status) !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        error: 'Only orders awaiting payment can be cancelled.'
+      });
+    }
+
+    await db.transaction(async (trx) => {
+      await trx(TABLES.ORDERS)
+        .where('id', order.id)
+        .update({ status: 'cancelled', updated_at: new Date() });
+
+      // Remove only the locked rows this order created. Rows for books the
+      // member already owns (or rows attached to another order) stay intact.
+      await trx(TABLES.USER_LIBRARY)
+        .where({ order_id: order.id, can_download: false, can_read_online: false })
+        .del();
+    });
+
+    const updatedOrder = await db(TABLES.ORDERS).where('id', order.id).first();
+    updatedOrder.items = parseItems(updatedOrder.items);
+    res.json({ success: true, data: updatedOrder });
+  } catch (error) {
+    console.error('Error cancelling order:', error);
+    res.status(500).json({ success: false, error: 'Failed to cancel order' });
+  }
+});
+
 // Resend the purchase email (buyer or admin). Safe to call repeatedly.
 app.post('/api/orders/:id/resend-email', requireAuth, async (req, res) => {
   try {
