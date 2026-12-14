@@ -7,6 +7,8 @@ node_modules/
 .env.*.local
 .env.vercel
 vercel-env.txt
+vercel-*.txt
+*-vars.txt
 
 # User-uploaded files (runtime data, created by the server)
 uploads/

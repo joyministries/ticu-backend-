@@ -956,6 +956,29 @@ app.post('/api/admin/upload', requireAdmin, upload.single('file'), (req, res) =>
 app.get('/api/books', requireAdmin, async (req, res) => {
   try {
     const books = await db(TABLES.ITEMS).orderBy('created_at', 'desc');
+
+    // Only paid orders count as a sale. Aggregate units and distinct orders
+    // per title so the admin table can show sold copies.
+    const completedOrders = await db(TABLES.ORDERS)
+      .where('status', 'completed')
+      .select('id', 'items');
+    const salesByBook = new Map();
+    for (const order of completedOrders) {
+      const seen = new Set();
+      for (const item of parseItems(order.items)) {
+        const bookId = Number(item && item.id);
+        if (!bookId) continue;
+        const quantity = Math.max(1, Number(item.quantity) || 1);
+        const entry = salesByBook.get(bookId) || { units: 0, orders: 0 };
+        entry.units += quantity;
+        if (!seen.has(bookId)) {
+          entry.orders += 1;
+          seen.add(bookId);
+        }
+        salesByBook.set(bookId, entry);
+      }
+    }
+
     const withCats = [];
     for (const b of books) {
       const prices = typeof b.prices === 'string' ? safeJson(b.prices) : (b.prices || {});
@@ -963,7 +986,14 @@ app.get('/api/books', requireAdmin, async (req, res) => {
         .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
         .where(`${TABLES.ITEM_CATEGORIES}.item_id`, b.id)
         .select(`${TABLES.CATEGORIES}.id`, `${TABLES.CATEGORIES}.name`);
-      withCats.push({ ...b, prices, categories });
+      const sales = salesByBook.get(b.id) || { units: 0, orders: 0 };
+      withCats.push({
+        ...b,
+        prices,
+        categories,
+        purchase_count: sales.units,
+        order_count: sales.orders,
+      });
     }
     res.json({ success: true, data: withCats });
   } catch (error) {
