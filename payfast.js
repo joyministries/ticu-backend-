@@ -141,7 +141,13 @@ function backendUrl() {
 }
 
 function frontendUrl() {
-  return (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const configured = (process.env.FRONTEND_URL || '').replace(/\/+$/, '');
+  // Production was provisioned with the old dead domain. Keep the storefront
+  // on the canonical host even if that stale value is still in Vercel's env.
+  if (!configured || configured === 'https://ticu.vercel.app') {
+    return 'https://ticu-frontend.vercel.app';
+  }
+  return configured;
 }
 
 function resolveReturnUrl(explicit) {

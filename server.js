@@ -10,6 +10,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const payfast = require('./payfast');
+const downloads = require('./downloads');
+const { sendPurchaseEmail } = require('./email');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -157,6 +159,35 @@ async function requireAdmin(req, res, next) {
   } catch (error) {
     return res.status(401).json({ success: false, error: 'Invalid or expired token' });
   }
+}
+
+// Require a valid JWT. Attaches the full user row to req.user.
+async function requireAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ success: false, error: 'Authentication required' });
+    }
+    const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+    const user = await db(TABLES.USERS).where('id', decoded.userId).first();
+    if (!user) {
+      return res.status(401).json({ success: false, error: 'Invalid or expired token' });
+    }
+    if (!user.is_active) {
+      return res.status(403).json({ success: false, error: 'Account is deactivated' });
+    }
+    req.user = user;
+    next();
+  } catch (error) {
+    return res.status(401).json({ success: false, error: 'Invalid or expired token' });
+  }
+}
+
+function isSelfOrAdmin(req, userId) {
+  return Boolean(
+    req.user &&
+      (req.user.role === 'admin' || Number(req.user.id) === Number(userId))
+  );
 }
 
 // Health check endpoint
@@ -1058,19 +1089,65 @@ app.delete('/api/books/:id', requireAdmin, async (req, res) => {
 
 // ============ ORDERS ENDPOINTS ============
 
-// Create order (checkout)
-app.post('/api/orders', async (req, res) => {
+/**
+ * Send the delivery email once per order. Called after the ITN and after an
+ * admin marks an order completed. Never throws into the payment path.
+ */
+async function sendOrderEmailIfNeeded(order) {
+  if (!order || String(order.status) !== 'completed' || order.email_sent_at) {
+    return { sent: false, reason: 'not-eligible' };
+  }
   try {
-    const { user_id, currency, items, payment_method = 'payfast' } = req.body;
+    const user = await db(TABLES.USERS).where('id', order.user_id).first();
+    if (!user) return { sent: false, reason: 'no-user' };
 
-    if (!user_id || !currency || !items || !items.length) {
-      return res.status(400).json({ success: false, error: 'user_id, currency, and items are required' });
+    const items = parseItems(order.items);
+    const ids = items.map((item) => item.id).filter((id) => Number.isFinite(Number(id)));
+    const books = ids.length ? await db(TABLES.ITEMS).whereIn('id', ids) : [];
+    const booksById = Object.fromEntries(books.map((book) => [book.id, book]));
+
+    const result = await sendPurchaseEmail({ order, user, items, booksById });
+    if (result.sent) {
+      await db(TABLES.ORDERS).where('id', order.id).update({ email_sent_at: new Date() });
     }
+    return result;
+  } catch (error) {
+    console.error(`Purchase email failed for order ${order?.id}:`, error.message);
+    return { sent: false, reason: 'send-failed' };
+  }
+}
+
+// Create order (checkout)
+app.post('/api/orders', requireAuth, async (req, res) => {
+  try {
+    const { currency, items, payment_method = 'payfast' } = req.body;
+
+    if (!currency || !items || !items.length) {
+      return res.status(400).json({ success: false, error: 'currency and items are required' });
+    }
+
+    // Admins may create an order for another member; everyone else is locked
+    // to their own account so a crafted request cannot buy into someone else's
+    // library.
+    const user_id =
+      req.user.role === 'admin' && req.body.user_id
+        ? Number(req.body.user_id)
+        : Number(req.user.id);
 
     // Verify user exists
     const user = await db(TABLES.USERS).where('id', user_id).first();
     if (!user) {
       return res.status(404).json({ success: false, error: 'User not found' });
+    }
+
+    const deliveryEmail = String(req.body.delivery_email || user.email || '')
+      .trim()
+      .toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(deliveryEmail)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Enter a valid email address for your ebook delivery.'
+      });
     }
 
     // Calculate totals from the catalogue, never from the client-supplied
@@ -1100,6 +1177,7 @@ app.post('/api/orders', async (req, res) => {
         id: book.id,
         title: book.name,
         author: book.author || '',
+        cover_path: book.cover_path || null,
         quantity,
         price,
         price_usd: priceUsd,
@@ -1122,6 +1200,7 @@ app.post('/api/orders', async (req, res) => {
         total,
         status: 'pending',
         payment_method,
+        delivery_email: deliveryEmail,
         items: JSON.stringify(orderItems)
       });
     
@@ -1161,13 +1240,13 @@ app.post('/api/orders', async (req, res) => {
 });
 
 // Get user's orders
-app.get('/api/orders', async (req, res) => {
+app.get('/api/orders', requireAuth, async (req, res) => {
   try {
-    const { user_id, status, limit = 50, offset = 0 } = req.query;
-    
-    if (!user_id) {
-      return res.status(400).json({ success: false, error: 'user_id is required' });
-    }
+    const { status, limit = 50, offset = 0 } = req.query;
+    const user_id =
+      req.user.role === 'admin' && req.query.user_id
+        ? Number(req.query.user_id)
+        : Number(req.user.id);
 
     let query = db('ticu_orders')
       .where('user_id', user_id)
@@ -1192,7 +1271,7 @@ app.get('/api/orders', async (req, res) => {
 });
 
 // Get single order
-app.get('/api/orders/:id', async (req, res) => {
+app.get('/api/orders/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
     
@@ -1200,6 +1279,9 @@ app.get('/api/orders/:id', async (req, res) => {
     
     if (!order) {
       return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+    if (!isSelfOrAdmin(req, order.user_id)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this order' });
     }
     
     order.items = parseItems(order.items);
@@ -1230,7 +1312,7 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
       updateData.payment_reference = payment_reference;
     }
     
-    const [affected] = await db('ticu_orders')
+    const affected = await db('ticu_orders')
       .where('id', id)
       .update(updateData);
     
@@ -1263,22 +1345,67 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
           });
       }
     }
-    
-    res.json({ success: true, data: order });
+
+    const updatedOrder = await db('ticu_orders').where('id', id).first();
+    updatedOrder.items = parseItems(updatedOrder.items);
+    if (status === 'completed') {
+      await sendOrderEmailIfNeeded(updatedOrder);
+    }
+
+    res.json({ success: true, data: updatedOrder });
   } catch (error) {
     console.error('Error updating order status:', error);
     res.status(500).json({ success: false, error: 'Failed to update order status' });
   }
 });
 
+// Resend the purchase email (buyer or admin). Safe to call repeatedly.
+app.post('/api/orders/:id/resend-email', requireAuth, async (req, res) => {
+  try {
+    const order = await db('ticu_orders').where('id', req.params.id).first();
+    if (!order) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+    if (!isSelfOrAdmin(req, order.user_id)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this order' });
+    }
+    if (order.status !== 'completed') {
+      return res.status(400).json({ success: false, error: 'This order has not been paid yet.' });
+    }
+
+    order.items = parseItems(order.items);
+    const result = await sendOrderEmailIfNeeded({
+      ...order,
+      email_sent_at: null // an explicit resend ignores the previous send
+    });
+
+    if (result.sent) {
+      return res.json({
+        success: true,
+        data: { sent: true, to: order.delivery_email }
+      });
+    }
+    const message =
+      result.reason === 'not-configured'
+        ? 'Email delivery is not set up yet. Your books are available in My Purchases.'
+        : 'The email could not be sent. Your books are still available in My Purchases.';
+    return res.status(200).json({ success: false, error: message, data: result });
+  } catch (error) {
+    console.error('Error resending purchase email:', error);
+    res.status(500).json({ success: false, error: 'Failed to resend the email' });
+  }
+});
+
 // ============ USER LIBRARY ENDPOINTS ============
 
 // Get user's library (purchased books)
-app.get('/api/users/:userId/library', async (req, res) => {
+app.get('/api/users/:userId/library', requireAuth, async (req, res) => {
   try {
     const { userId } = req.params;
     const { limit = 50, offset = 0 } = req.query;
-    
+    if (!isSelfOrAdmin(req, userId)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this library' });
+    }
     const library = await db('ticu_user_library')
       .join('ticu_items', 'ticu_user_library.book_id', 'ticu_items.id')
       .where('ticu_user_library.user_id', userId)
@@ -1299,10 +1426,12 @@ app.get('/api/users/:userId/library', async (req, res) => {
 });
 
 // Check if user owns a book
-app.get('/api/users/:userId/library/check/:bookId', async (req, res) => {
+app.get('/api/users/:userId/library/check/:bookId', requireAuth, async (req, res) => {
   try {
     const { userId, bookId } = req.params;
-    
+    if (!isSelfOrAdmin(req, userId)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this library' });
+    }
     const entry = await db('ticu_user_library')
       .where('user_id', userId)
       .where('book_id', bookId)
@@ -1323,11 +1452,13 @@ app.get('/api/users/:userId/library/check/:bookId', async (req, res) => {
 });
 
 // Get book download/read URL (after purchase verification)
-app.get('/api/users/:userId/library/:bookId/access', async (req, res) => {
+app.get('/api/users/:userId/library/:bookId/access', requireAuth, async (req, res) => {
   try {
     const { userId, bookId } = req.params;
     const { type } = req.query; // 'download' or 'read'
-    
+    if (!isSelfOrAdmin(req, userId)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this library' });
+    }
     const entry = await db('ticu_user_library')
       .where('ticu_user_library.user_id', userId)
       .where('ticu_user_library.book_id', bookId)
@@ -1345,12 +1476,13 @@ app.get('/api/users/:userId/library/:bookId/access', async (req, res) => {
       if (!entry.can_download) {
         return res.status(403).json({ success: false, error: 'Download not allowed for this book' });
       }
-      // Return placeholder - in production, return signed URL
+      const token = downloads.signDownloadToken(userId, bookId);
       return res.json({ 
         success: true, 
         data: { 
-          pdf_url: `/api/books/${bookId}/download/pdf`,
-          epub_url: `/api/books/${bookId}/download/epub`
+          pdf_url: downloads.tokenUrl('download/pdf', bookId, token),
+          read_url: downloads.tokenUrl('read', bookId, token),
+          expires_in: Math.floor(downloads.DEFAULT_TTL_MS / 1000)
         } 
       });
     }
@@ -1359,10 +1491,13 @@ app.get('/api/users/:userId/library/:bookId/access', async (req, res) => {
       if (!entry.can_read_online) {
         return res.status(403).json({ success: false, error: 'Online reading not allowed for this book' });
       }
+      const token = downloads.signDownloadToken(userId, bookId);
       return res.json({ 
         success: true, 
         data: { 
-          read_url: `/api/books/${bookId}/read`
+          read_url: downloads.tokenUrl('read', bookId, token),
+          pdf_url: downloads.tokenUrl('download/pdf', bookId, token),
+          expires_in: Math.floor(downloads.DEFAULT_TTL_MS / 1000)
         } 
       });
     }
@@ -1373,6 +1508,77 @@ app.get('/api/users/:userId/library/:bookId/access', async (req, res) => {
     res.status(500).json({ success: false, error: 'Failed to get book access' });
   }
 });
+
+// ============ GATED EBOOK FILE DELIVERY ============
+
+/**
+ * Stream a private PDF after verifying the signed token and the library row.
+ * The token is the credential, so this route works in a plain browser/email
+ * link without an Authorization header. `disposition` decides attachment vs
+ * inline reading.
+ */
+async function serveBookFile(req, res, disposition) {
+  try {
+    const bookId = Number(req.params.id);
+    if (!Number.isFinite(bookId)) {
+      return res.status(400).json({ success: false, error: 'Invalid book id' });
+    }
+
+    const payload = downloads.verifyDownloadToken(req.query.token, bookId);
+    if (!payload) {
+      return res.status(403).json({ success: false, error: 'This download link is invalid or has expired.' });
+    }
+
+    const entry = await db(TABLES.USER_LIBRARY)
+      .where({ user_id: payload.u, book_id: bookId })
+      .first();
+    const requiredFlag = disposition === 'inline' ? 'can_read_online' : 'can_download';
+    if (!entry || !entry[requiredFlag]) {
+      return res.status(403).json({ success: false, error: 'This book has not been paid for.' });
+    }
+
+    const book = await db(TABLES.ITEMS).where('id', bookId).first();
+    if (!book) {
+      return res.status(404).json({ success: false, error: 'Book not found' });
+    }
+
+    const file = downloads.privatePdfPath(book);
+    if (!file) {
+      return res.status(404).json({ success: false, error: 'The ebook file is not available.' });
+    }
+
+    const stat = fs.statSync(file);
+    const filename = path.basename(file);
+    const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader(
+      'Content-Disposition',
+      `${disposition}; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+    );
+
+    const stream = fs.createReadStream(file);
+    stream.on('error', (error) => {
+      console.error('Ebook stream error:', error.message);
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, error: 'Could not read the ebook file' });
+      } else {
+        res.destroy(error);
+      }
+    });
+    stream.pipe(res);
+  } catch (error) {
+    console.error('Error serving ebook:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, error: 'Failed to deliver the ebook' });
+    }
+  }
+}
+
+app.get('/api/books/:id/download/pdf', (req, res) => serveBookFile(req, res, 'attachment'));
+app.get('/api/books/:id/read', (req, res) => serveBookFile(req, res, 'inline'));
 
 // ============ EXTERNAL PURCHASE API (for other apps) ============
 
@@ -1480,7 +1686,7 @@ app.post('/api/external/purchase', async (req, res) => {
         total: parseFloat(createdOrder.total).toFixed(2),
         currency: createdOrder.currency,
         status: createdOrder.status,
-        payment_url: `${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment/${createdOrder.id}`,
+        payment_url: `${payfast.frontendUrl()}/payment/${createdOrder.id}`,
         callback_url: callback_url || null,
         expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString() // 30 min
       }
@@ -1751,6 +1957,11 @@ app.post('/api/payments/payfast/notify', async (req, res) => {
             order_id: order.id
           });
       }
+
+      // Best-effort delivery email. The transport is still a stub, so this
+      // logs and returns without failing the ITN.
+      order.status = 'completed';
+      await sendOrderEmailIfNeeded(order);
     }
 
     return res.status(200).json({ status: 'ok' });

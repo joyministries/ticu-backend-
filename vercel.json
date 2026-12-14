@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "server.js": {
+      "includeFiles": "private/ebooks/**",
+      "maxDuration": 30
+    }
+  }
+}
