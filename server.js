@@ -9,6 +9,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const payfast = require('./payfast');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -30,6 +31,32 @@ const TABLES = {
   ORDERS: 'ticu_orders',
   USER_LIBRARY: 'ticu_user_library'
 };
+
+/**
+ * Order items live in a longtext column. Depending on the row/driver they can
+ * come back as a JSON string, a Buffer, or an already-parsed array — accept
+ * all three so order reads and the PayFast ITN never throw.
+ */
+function parseItems(value) {
+  if (Array.isArray(value)) return value;
+  if (Buffer.isBuffer(value)) {
+    try {
+      const parsed = JSON.parse(value.toString('utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
 
 // Public origins used to convert stored relative media paths into absolute URLs
 // for external API consumers. Book covers live in the frontend's public folder;
@@ -1046,7 +1073,10 @@ app.post('/api/orders', async (req, res) => {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    // Calculate totals
+    // Calculate totals from the catalogue, never from the client-supplied
+    // price — otherwise a crafted checkout request could buy a book for R0.
+    const normalizedCurrency = String(currency).toUpperCase();
+    const rate = payfast.RATES[normalizedCurrency] || 1;
     let subtotal = 0;
     const orderItems = [];
 
@@ -1055,10 +1085,16 @@ app.post('/api/orders', async (req, res) => {
       if (!book) {
         return res.status(404).json({ success: false, error: `Book ${item.id} not found` });
       }
-      // Price comes from frontend (item.price) or fallback to 0
-      const price = item.price ?? 0;
-      const quantity = item.quantity || 1;
-      const lineTotal = price * quantity;
+      const prices = typeof book.prices === 'string'
+        ? JSON.parse(book.prices || '{}')
+        : (book.prices || {});
+      const priceUsd = Number(prices.USD ?? 0);
+      if (!Number.isFinite(priceUsd) || priceUsd <= 0) {
+        return res.status(400).json({ success: false, error: `Book ${item.id} has no price` });
+      }
+      const quantity = Math.max(1, Math.min(99, Number(item.quantity) || 1));
+      const price = Number((priceUsd * rate).toFixed(2));
+      const lineTotal = Number((price * quantity).toFixed(2));
       subtotal += lineTotal;
       orderItems.push({
         id: book.id,
@@ -1066,10 +1102,12 @@ app.post('/api/orders', async (req, res) => {
         author: book.author || '',
         quantity,
         price,
-        currency,
+        price_usd: priceUsd,
+        currency: normalizedCurrency,
         line_total: lineTotal
       });
     }
+    subtotal = Number(subtotal.toFixed(2));
 
     const tax = 0;
     const total = subtotal;
@@ -1078,7 +1116,7 @@ app.post('/api/orders', async (req, res) => {
     const insertResult = await db(TABLES.ORDERS)
       .insert({
         user_id,
-        currency,
+        currency: normalizedCurrency,
         subtotal,
         tax,
         total,
@@ -1091,7 +1129,9 @@ app.post('/api/orders', async (req, res) => {
     const orderId = Array.isArray(insertResult) ? insertResult[0] : insertResult;
     const createdOrder = await db(TABLES.ORDERS).where('id', orderId).first();
 
-    // Add to user library (for each item)
+    // Put the titles in the member's library as PENDING. Download/read access
+    // is enabled by the payment notification (ITN) once PayFast confirms the
+    // payment — an abandoned checkout must not unlock the files.
     for (const item of orderItems) {
       await db('ticu_user_library')
         .insert({
@@ -1100,11 +1140,11 @@ app.post('/api/orders', async (req, res) => {
           order_id: orderId,
           price_paid: item.price,
           currency: item.currency,
-          can_download: true,
-          can_read_online: true
+          can_download: false,
+          can_read_online: false
         })
         .onConflict(['user_id', 'book_id'])
-        .ignore(); // Skip if already in library
+        .ignore(); // Existing rows keep their access flags
     }
 
     res.status(201).json({ 
@@ -1141,7 +1181,7 @@ app.get('/api/orders', async (req, res) => {
     
     // Parse items JSON
     for (let order of orders) {
-      order.items = JSON.parse(order.items || '[]');
+      order.items = parseItems(order.items);
     }
 
     res.json({ success: true, data: orders });
@@ -1162,7 +1202,7 @@ app.get('/api/orders/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Order not found' });
     }
     
-    order.items = JSON.parse(order.items || '[]');
+    order.items = parseItems(order.items);
     
     res.json({ success: true, data: order });
   } catch (error) {
@@ -1172,7 +1212,7 @@ app.get('/api/orders/:id', async (req, res) => {
 });
 
 // Update order status (for payment webhooks)
-app.patch('/api/orders/:id/status', async (req, res) => {
+app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { status, payment_reference } = req.body;
@@ -1200,9 +1240,10 @@ app.patch('/api/orders/:id/status', async (req, res) => {
     
     const order = await db('ticu_orders').where('id', id).first();
     
-    // If completed, add items to user library
+    // If completed, enable the member's access. Checkout creates the rows as
+    // pending, so merge instead of ignore.
     if (status === 'completed') {
-      const items = JSON.parse(order.items || '[]');
+      const items = parseItems(order.items);
       for (const item of items) {
         await db('ticu_user_library')
           .insert({
@@ -1215,7 +1256,11 @@ app.patch('/api/orders/:id/status', async (req, res) => {
             can_read_online: true
           })
           .onConflict(['user_id', 'book_id'])
-          .ignore();
+          .merge({
+            can_download: true,
+            can_read_online: true,
+            order_id: order.id
+          });
       }
     }
     
@@ -1463,7 +1508,7 @@ app.get('/api/external/purchase/:orderId', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Order not found' });
     }
 
-    order.items = JSON.parse(order.items || '[]');
+    order.items = parseItems(order.items);
 
     res.json({ 
       success: true, 
@@ -1531,7 +1576,7 @@ app.post('/api/external/payment/webhook', async (req, res) => {
 
     // If payment completed, enable library access
     if (status === 'completed') {
-      const items = JSON.parse(order.items || '[]');
+      const items = parseItems(order.items);
       for (const item of items) {
         await db('ticu_user_library')
           .where('order_id', order_id)
@@ -1555,15 +1600,24 @@ app.post('/api/external/payment/webhook', async (req, res) => {
 // Initiate PayFast payment for an order
 app.post('/api/payments/payfast/initiate', async (req, res) => {
   try {
-    const { order_id, return_url, cancel_url } = req.body;
-    
+    const { order_id, return_url, cancel_url } = req.body || {};
+
     if (!order_id) {
       return res.status(400).json({ success: false, error: 'order_id is required' });
+    }
+    if (!payfast.isConfigured()) {
+      return res.status(503).json({
+        success: false,
+        error: 'PayFast is not configured. Set PAYFAST_MERCHANT_ID and PAYFAST_MERCHANT_KEY.'
+      });
     }
 
     const order = await db('ticu_orders').where('id', order_id).first();
     if (!order) {
       return res.status(404).json({ success: false, error: 'Order not found' });
+    }
+    if (order.status === 'completed') {
+      return res.status(409).json({ success: false, error: 'This order has already been paid.' });
     }
 
     const user = await db('ticu_users').where('id', order.user_id).first();
@@ -1571,30 +1625,38 @@ app.post('/api/payments/payfast/initiate', async (req, res) => {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    // Default URLs
-    const baseUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
-    const finalReturnUrl = return_url || `${baseUrl}/payment/success?order_id=${order.id}`;
-    const finalCancelUrl = cancel_url || `${baseUrl}/payment/cancel?order_id=${order.id}`;
-    const notifyUrl = `${process.env.BACKEND_URL || 'http://localhost:3002'}/api/payments/payfast/notify`;
-
-    // Check if PayFast is configured
-    if (!process.env.PAYFAST_MERCHANT_ID || !process.env.PAYFAST_MERCHANT_KEY) {
-      return res.status(503).json({ 
-        success: false, 
-        error: 'PayFast not configured. Please set PAYFAST_MERCHANT_ID and PAYFAST_MERCHANT_KEY.' 
-      });
+    const items = parseItems(order.items);
+    // PayFast settles in ZAR. Convert from the order currency so a USD 8.99
+    // book is charged the equivalent rand amount.
+    const amountZar = payfast.orderAmountZar(order, items);
+    if (!Number.isFinite(amountZar) || amountZar <= 0) {
+      return res.status(400).json({ success: false, error: 'Order amount is invalid' });
     }
 
-    // Create payment form data
-    const formData = payfast.createPaymentForm(order, user, finalReturnUrl, notifyUrl, finalCancelUrl);
-    const formHtml = payfast.generatePaymentFormHtml(formData);
+    const description = items
+      .map((item) => `${item.title}${item.quantity > 1 ? ` x${item.quantity}` : ''}`)
+      .join(', ');
 
-    res.json({ 
-      success: true, 
+    const formFields = payfast.buildFormData({
+      orderId: order.id,
+      amount: amountZar,
+      itemName: `TICU order #${order.id}`,
+      itemDescription: description.slice(0, 255),
+      nameFirst: user.first_name || user.username || 'Customer',
+      nameLast: user.last_name || '',
+      email: user.email || '',
+      returnUrl: return_url,
+      cancelUrl: cancel_url,
+    });
+
+    res.json({
+      success: true,
       data: {
-        form_html: formHtml,
-        action_url: payfast.baseUrl + '/eng/process',
-        form_data: formData
+        order_id: order.id,
+        payfast_url: payfast.processUrl(),
+        form_fields: formFields,
+        amount_zar: amountZar,
+        currency: order.currency
       }
     });
   } catch (error) {
@@ -1603,80 +1665,72 @@ app.post('/api/payments/payfast/initiate', async (req, res) => {
   }
 });
 
-// PayFast ITN (Instant Transaction Notification) - Webhook
+// PayFast ITN (Instant Transaction Notification) — the authoritative result.
+// PayFast retries non-2xx responses, so validation rejections return 200 with
+// a status body; only transient server errors return 500.
 app.post('/api/payments/payfast/notify', async (req, res) => {
   try {
-    const pfData = req.body;
-    
-    console.log('PayFast ITN received:', pfData);
+    const pfData = { ...(req.body || {}) };
+    const receivedSignature = pfData.signature;
+    delete pfData.signature;
 
-    // Verify signature
-    if (!payfast.verifyNotification(pfData)) {
-      console.warn('PayFast notification signature verification failed');
-      return res.status(400).send('Invalid signature');
+    console.log('PayFast ITN received:', {
+      m_payment_id: pfData.m_payment_id,
+      payment_status: pfData.payment_status,
+      amount_gross: pfData.amount_gross
+    });
+
+    // 1. Signature check — cheap, catches forgery before any DB work.
+    if (!payfast.verifySignature(pfData, receivedSignature)) {
+      console.warn('PayFast ITN rejected: signature mismatch');
+      return res.status(200).json({ status: 'rejected' });
     }
 
-    // Validate with PayFast server (ITN validation)
-    const isValid = await payfast.validateITN(pfData);
-    if (!isValid) {
-      console.warn('PayFast ITN validation failed');
-      return res.status(400).send('ITN validation failed');
+    // 2. Authoritative server-side validation with PayFast.
+    const valid = await payfast.validateItnWithPayfast(pfData);
+    if (!valid) {
+      console.warn('PayFast ITN rejected: server validation failed');
+      return res.status(200).json({ status: 'rejected' });
     }
 
-    const { m_payment_id, payment_status, pf_payment_id, amount_gross, payment_data } = pfData;
-    const orderId = parseInt(m_payment_id);
-
-    if (!orderId) {
-      console.warn('Invalid order ID in PayFast notification');
-      return res.status(400).send('Invalid order ID');
+    const orderId = parseInt(pfData.m_payment_id, 10);
+    if (!Number.isFinite(orderId)) {
+      console.warn('PayFast ITN rejected: invalid m_payment_id');
+      return res.status(200).json({ status: 'rejected' });
     }
 
     const order = await db('ticu_orders').where('id', orderId).first();
     if (!order) {
-      console.warn(`Order ${orderId} not found for PayFast notification`);
-      return res.status(404).send('Order not found');
+      console.warn(`PayFast ITN for unknown order ${orderId}`);
+      return res.status(200).json({ status: 'rejected' });
     }
 
-    // Verify amount matches
-    const expectedAmount = parseFloat(order.total).toFixed(2);
-    const receivedAmount = parseFloat(amount_gross).toFixed(2);
-    if (expectedAmount !== receivedAmount) {
-      console.warn(`Amount mismatch: expected ${expectedAmount}, received ${receivedAmount}`);
-      return res.status(400).send('Amount mismatch');
+    // 3. Amount reconciliation in ZAR.
+    const items = parseItems(order.items);
+    const expectedZar = payfast.orderAmountZar(order, items);
+    const receivedZar = Number(pfData.amount_gross);
+    if (!Number.isFinite(receivedZar) || Math.abs(receivedZar - expectedZar) > 0.01) {
+      console.warn(
+        `PayFast amount mismatch for order ${orderId}: expected ${expectedZar}, received ${pfData.amount_gross}`
+      );
+      return res.status(200).json({ status: 'rejected' });
     }
 
-    // Update order based on payment status
-    let newStatus;
-    switch (payment_status) {
-      case 'COMPLETE':
-        newStatus = 'completed';
-        break;
-      case 'FAILED':
-      case 'CANCELLED':
-        newStatus = 'failed';
-        break;
-      case 'PENDING':
-        newStatus = 'pending';
-        break;
-      default:
-        newStatus = 'pending';
-    }
+    const paymentStatus = String(pfData.payment_status || '').toUpperCase();
+    let newStatus = 'pending';
+    if (paymentStatus === 'COMPLETE') newStatus = 'completed';
+    else if (paymentStatus === 'FAILED' || paymentStatus === 'CANCELLED') newStatus = 'failed';
 
     const updateData = {
       status: newStatus,
-      payment_reference: pf_payment_id,
+      payment_reference: pfData.pf_payment_id || order.payment_reference,
       updated_at: new Date()
     };
-
-    if (newStatus === 'completed') {
-      updateData.completed_at = new Date();
-    }
+    if (newStatus === 'completed') updateData.completed_at = new Date();
 
     await db('ticu_orders').where('id', orderId).update(updateData);
 
-    // If payment completed, add items to user library
     if (newStatus === 'completed') {
-      const items = JSON.parse(order.items || '[]');
       for (const item of items) {
         await db('ticu_user_library')
           .insert({
@@ -1689,36 +1743,40 @@ app.post('/api/payments/payfast/notify', async (req, res) => {
             can_read_online: true
           })
           .onConflict(['user_id', 'book_id'])
-          .ignore();
+          // Pending rows created at checkout exist, so enable them instead of
+          // ignoring the insert.
+          .merge({
+            can_download: true,
+            can_read_online: true,
+            order_id: order.id
+          });
       }
     }
 
-    // Respond with 200 OK to acknowledge receipt
-    res.status(200).send('OK');
+    return res.status(200).json({ status: 'ok' });
   } catch (error) {
     console.error('PayFast notification error:', error);
-    res.status(500).send('Server error');
+    // 500 makes PayFast retry the ITN — appropriate for transient DB errors.
+    return res.status(500).json({ status: 'error' });
   }
 });
 
-// Payment return page (user redirected back from PayFast)
-app.get('/api/payments/payfast/return', async (req, res) => {
-  try {
-    const { order_id, payment_status } = req.query;
-    
-    const baseUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
-    
-    if (payment_status === 'COMPLETE') {
-      return res.redirect(`${baseUrl}/payment/success?order_id=${order_id}&status=completed`);
-    } else if (payment_status === 'CANCELLED') {
-      return res.redirect(`${baseUrl}/payment/cancel?order_id=${order_id}&status=cancelled`);
-    } else {
-      return res.redirect(`${baseUrl}/payment/pending?order_id=${order_id}&status=pending`);
-    }
-  } catch (error) {
-    console.error('Payment return error:', error);
-    res.redirect(`${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment/error`);
-  }
+// Browser return from PayFast — redirect into the storefront.
+app.get('/api/payments/payfast/return', (req, res) => {
+  const orderId = req.query.m_payment_id || req.query.order_id || '';
+  const base = payfast.frontendUrl();
+  return res.redirect(
+    `${base}/payment/success${orderId ? `?order_id=${encodeURIComponent(orderId)}` : ''}`
+  );
+});
+
+// Browser cancel from PayFast — redirect into the storefront.
+app.get('/api/payments/payfast/cancel', (req, res) => {
+  const orderId = req.query.m_payment_id || req.query.order_id || '';
+  const base = payfast.frontendUrl();
+  return res.redirect(
+    `${base}/payment/cancel${orderId ? `?order_id=${encodeURIComponent(orderId)}` : ''}`
+  );
 });
 
 // Error handling middleware
