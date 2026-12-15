@@ -9,6 +9,7 @@ node_modules/
 vercel-env.txt
 vercel-*.txt
 *-vars.txt
+payfast.txt
 
 # User-uploaded files (runtime data, created by the server)
 uploads/

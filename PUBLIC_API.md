@@ -14,7 +14,7 @@ GET /api/public/books
 
 | Parameter | Default | Description |
 |---|---|---|
-| `currency` | `USD` | Currency for the top-level `price` field. All prices are still returned in `prices`. |
+| `currency` | `USD` | Currency for the top-level `price`, `original_price`, and `discount_amount` fields. All prices are still returned in `prices` and `sale_prices`. |
 | `limit` | `50` | Number of books to return. |
 | `offset` | `0` | Pagination offset. |
 | `search` | — | Matches title or description. |
@@ -38,13 +38,24 @@ curl "https://ticu-backend.vercel.app/api/public/books?currency=USD&limit=20"
       "author": "Jeff van Wyk",
       "description": "Full description…",
       "short_description": "Experiencing God's supernatural power",
-      "price": 8.99,
+      "price": 7.19,
+      "original_price": 8.99,
+      "discount_percent": 20,
+      "discount_amount": 1.8,
+      "is_discounted": true,
       "currency": "USD",
       "prices": {
         "USD": 8.99,
         "ZAR": 163.62,
         "KES": 1160
       },
+      "sale_prices": {
+        "USD": 7.19,
+        "ZAR": 130.9,
+        "KES": 928
+      },
+      "is_new": true,
+      "new_until": "2027-01-14T07:25:34.000Z",
       "cover_url": "https://ticu-frontend.vercel.app/covers/The_Baptism_in_the_Holy_Spirit.webp",
       "cover_path": "https://ticu-frontend.vercel.app/covers/The_Baptism_in_the_Holy_Spirit.webp",
       "format": "PDF",
@@ -92,5 +103,11 @@ Returns category `id`, `name`, `description`, and `color`, for filter menus.
 ## Notes
 
 - Only books with `is_active = 1` are returned.
+- `price` is the amount to display and charge in the requested currency. It already includes the book's percentage discount.
+- `original_price` is the pre-discount price in the requested currency. Use it for a struck-through price next to `price`.
+- `prices` holds the original list price by currency; `sale_prices` holds the discounted price by currency. Use `sale_prices[currency]` when rendering a currency other than the one you requested.
+- `discount_percent` is `0` when a book has no discount, and is capped at `90`.
+- `is_new` is `true` for 30 days after the book's `created_at`. `new_until` is the exact expiry timestamp if you want to render a "New" badge and hide it later.
+- The backend recalculates the discounted price again when an order is created. Never send a client-side price as the amount to charge.
 - `cover_url` points at the storefront asset host. If that host changes, set `ASSET_BASE_URL` on the backend to the new public asset origin.
-- `GET /api/items` also exists and returns cover URLs, but `/api/public/books` is the intended public storefront feed because it excludes internal fields and returns the normalized `title` and `price`.
+- `GET /api/items` also exists and returns cover URLs, but `/api/public/books` is the intended public storefront feed because it excludes internal fields and returns the normalized `title`, discounted `price`, and new-arrival marker.

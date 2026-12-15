@@ -179,6 +179,58 @@ function salesFinalizeBucket(bucket) {
   };
 }
 
+// ---- Catalogue pricing helpers ---------------------------------------------
+// Discounts are stored as a percentage on the book. Every price shown to a
+// buyer and every amount charged is derived from this one value, so the
+// storefront, cart, PayFast form and order snapshot cannot disagree.
+const NEW_BOOK_DAYS = 30;
+const MAX_DISCOUNT_PERCENT = 90;
+
+function normalizeDiscountPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Number(Math.min(MAX_DISCOUNT_PERCENT, n).toFixed(2));
+}
+
+function discountedAmount(amount, percent) {
+  const base = Number(amount) || 0;
+  if (base <= 0) return 0;
+  return salesRound(base * (1 - normalizeDiscountPercent(percent) / 100));
+}
+
+function newBookInfo(createdAt) {
+  if (!createdAt) return { is_new: false, new_until: null };
+  const created = new Date(createdAt);
+  if (Number.isNaN(created.getTime())) return { is_new: false, new_until: null };
+  const newUntil = new Date(created.getTime() + NEW_BOOK_DAYS * 24 * 60 * 60 * 1000);
+  return {
+    is_new: Date.now() <= newUntil.getTime(),
+    new_until: newUntil.toISOString(),
+  };
+}
+
+function bookPricing(book, currency = 'USD') {
+  const prices = typeof book.prices === 'string' ? safeJson(book.prices) : (book.prices || {});
+  const requested = String(currency || 'USD').toUpperCase();
+  const originalPrice = Number(prices[requested] ?? prices.USD ?? 0);
+  const discountPercent = normalizeDiscountPercent(book.discount_percent);
+  const price = discountedAmount(originalPrice, discountPercent);
+  const salePrices = {};
+  for (const [code, value] of Object.entries(prices)) {
+    salePrices[code] = discountedAmount(value, discountPercent);
+  }
+  return {
+    prices,
+    sale_prices: salePrices,
+    price,
+    original_price: originalPrice,
+    discount_percent: discountPercent,
+    discount_amount: salesRound(originalPrice - price),
+    is_discounted: discountPercent > 0 && price < originalPrice,
+    ...newBookInfo(book.created_at),
+  };
+}
+
 // Middleware
 app.use(cors({
   origin: true, // Allow all origins
@@ -322,6 +374,7 @@ app.get('/api/public/books', async (req, res) => {
         `${TABLES.ITEMS}.description`,
         `${TABLES.ITEMS}.short_description`,
         `${TABLES.ITEMS}.prices`,
+        `${TABLES.ITEMS}.discount_percent`,
         `${TABLES.ITEMS}.author`,
         `${TABLES.ITEMS}.cover_path`,
         `${TABLES.ITEMS}.file_path`,
@@ -356,19 +409,25 @@ app.get('/api/public/books', async (req, res) => {
 
     const books = await query;
 
-    // Add price for requested currency and include all needed fields
+    // Add the requested-currency price, discount fields and new-arrival marker.
     const booksWithPrice = books.map(book => {
-      const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
-      const price = prices[currency] || prices.USD || 0;
+      const pricing = bookPricing(book, currency);
       const coverUrl = absoluteMediaUrl(book.cover_path);
       return {
         id: book.id,
         title: book.name,
         description: book.description,
         short_description: book.short_description,
-        price: price,
+        price: pricing.price,
+        original_price: pricing.original_price,
+        discount_percent: pricing.discount_percent,
+        discount_amount: pricing.discount_amount,
+        is_discounted: pricing.is_discounted,
         currency: currency,
-        prices: prices,
+        prices: pricing.prices,
+        sale_prices: pricing.sale_prices,
+        is_new: pricing.is_new,
+        new_until: pricing.new_until,
         author: book.author,
         file_path: book.file_path,
         cover_path: coverUrl,
@@ -437,8 +496,7 @@ app.get('/api/public/books/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Book not found' });
     }
 
-    const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
-    const price = prices[currency] || prices.USD || 0;
+    const pricing = bookPricing(book, currency);
 
     const categories = await db(TABLES.CATEGORIES)
       .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
@@ -455,9 +513,16 @@ app.get('/api/public/books/:id', async (req, res) => {
         description: book.description,
         short_description: book.short_description,
         author: book.author,
-        price: price,
+        price: pricing.price,
+        original_price: pricing.original_price,
+        discount_percent: pricing.discount_percent,
+        discount_amount: pricing.discount_amount,
+        is_discounted: pricing.is_discounted,
         currency: currency,
-        prices: prices,
+        prices: pricing.prices,
+        sale_prices: pricing.sale_prices,
+        is_new: pricing.is_new,
+        new_until: pricing.new_until,
         categories: categories,
         cover_path: coverUrl,
         cover_url: coverUrl,
@@ -1059,7 +1124,7 @@ app.get('/api/books', requireAdmin, async (req, res) => {
 
     const withCats = [];
     for (const b of books) {
-      const prices = typeof b.prices === 'string' ? safeJson(b.prices) : (b.prices || {});
+      const pricing = bookPricing(b, 'USD');
       const categories = await db(TABLES.CATEGORIES)
         .join(TABLES.ITEM_CATEGORIES, `${TABLES.CATEGORIES}.id`, `${TABLES.ITEM_CATEGORIES}.category_id`)
         .where(`${TABLES.ITEM_CATEGORIES}.item_id`, b.id)
@@ -1067,7 +1132,11 @@ app.get('/api/books', requireAdmin, async (req, res) => {
       const sales = salesByBook.get(b.id) || { units: 0, orders: 0 };
       withCats.push({
         ...b,
-        prices,
+        prices: pricing.prices,
+        sale_prices: pricing.sale_prices,
+        discount_percent: pricing.discount_percent,
+        is_new: pricing.is_new,
+        new_until: pricing.new_until,
         categories,
         purchase_count: sales.units,
         order_count: sales.orders,
@@ -1308,9 +1377,9 @@ app.get('/api/admin/sales', requireAdmin, async (req, res) => {
 app.post('/api/books', requireAdmin, async (req, res) => {
   try {
     const {
-      name, description, short_description, author, prices, cover_path, file_path,
-      format, category_id, isbn, page_count, language, is_featured, is_free,
-      file_size_mb, is_active = true, category_ids,
+      name, description, short_description, author, prices, discount_percent,
+      cover_path, file_path, format, category_id, isbn, page_count, language,
+      is_featured, is_free, file_size_mb, is_active = true, category_ids,
     } = req.body;
 
     if (!name) {
@@ -1323,6 +1392,7 @@ app.post('/api/books', requireAdmin, async (req, res) => {
       short_description: short_description || null,
       author: author || null,
       prices: JSON.stringify(prices || {}),
+      discount_percent: normalizeDiscountPercent(discount_percent),
       cover_path: cover_path || null,
       file_path: file_path || null,
       format: format || null,
@@ -1352,7 +1422,12 @@ app.post('/api/books', requireAdmin, async (req, res) => {
     }
 
     const book = await db(TABLES.ITEMS).where('id', bookId).first();
-    book.prices = typeof book.prices === 'string' ? safeJson(book.prices) : (book.prices || {});
+    const pricing = bookPricing(book, 'USD');
+    book.prices = pricing.prices;
+    book.sale_prices = pricing.sale_prices;
+    book.discount_percent = pricing.discount_percent;
+    book.is_new = pricing.is_new;
+    book.new_until = pricing.new_until;
     res.status(201).json({ success: true, data: book });
   } catch (error) {
     console.error('Error creating book:', error);
@@ -1377,6 +1452,7 @@ app.put('/api/books/:id', requireAdmin, async (req, res) => {
     if (b.page_count !== undefined) update.page_count = b.page_count || null;
     if (b.file_size_mb !== undefined) update.file_size_mb = b.file_size_mb || null;
     if (b.prices !== undefined) update.prices = JSON.stringify(b.prices || {});
+    if (b.discount_percent !== undefined) update.discount_percent = normalizeDiscountPercent(b.discount_percent);
     if (b.is_featured !== undefined) update.is_featured = !!b.is_featured;
     if (b.is_free !== undefined) update.is_free = !!b.is_free;
     if (b.is_active !== undefined) update.is_active = !!b.is_active;
@@ -1396,7 +1472,12 @@ app.put('/api/books/:id', requireAdmin, async (req, res) => {
     }
 
     const book = await db(TABLES.ITEMS).where('id', id).first();
-    book.prices = typeof book.prices === 'string' ? safeJson(book.prices) : (book.prices || {});
+    const pricing = bookPricing(book, 'USD');
+    book.prices = pricing.prices;
+    book.sale_prices = pricing.sale_prices;
+    book.discount_percent = pricing.discount_percent;
+    book.is_new = pricing.is_new;
+    book.new_until = pricing.new_until;
     res.json({ success: true, data: book });
   } catch (error) {
     console.error('Error updating book:', error);
@@ -1497,11 +1578,14 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       const prices = typeof book.prices === 'string'
         ? JSON.parse(book.prices || '{}')
         : (book.prices || {});
-      const priceUsd = Number(prices.USD ?? 0);
-      if (!Number.isFinite(priceUsd) || priceUsd <= 0) {
+      const basePriceUsd = Number(prices.USD ?? 0);
+      if (!Number.isFinite(basePriceUsd) || basePriceUsd <= 0) {
         return res.status(400).json({ success: false, error: `Book ${item.id} has no price` });
       }
+      const discountPercent = normalizeDiscountPercent(book.discount_percent);
+      const priceUsd = discountedAmount(basePriceUsd, discountPercent);
       const quantity = Math.max(1, Math.min(99, Number(item.quantity) || 1));
+      const originalPrice = Number((basePriceUsd * rate).toFixed(2));
       const price = Number((priceUsd * rate).toFixed(2));
       const lineTotal = Number((price * quantity).toFixed(2));
       subtotal += lineTotal;
@@ -1513,6 +1597,12 @@ app.post('/api/orders', requireAuth, async (req, res) => {
         quantity,
         price,
         price_usd: priceUsd,
+        original_price: originalPrice,
+        original_price_usd: basePriceUsd,
+        discount_percent: discountPercent,
+        discount_amount: salesRound(originalPrice - price),
+        discount_amount_usd: salesRound(basePriceUsd - priceUsd),
+        line_discount: salesRound((originalPrice - price) * quantity),
         currency: normalizedCurrency,
         line_total: lineTotal
       });
@@ -1974,7 +2064,9 @@ app.post('/api/external/purchase', async (req, res) => {
       return res.status(400).json({ success: false, error: 'customer_email is required' });
     }
 
-    // Validate books and calculate totals
+    // Validate books and calculate totals from the catalogue, applying the
+    // same per-book discount as the storefront checkout.
+    const normalizedCurrency = String(currency || 'USD').toUpperCase();
     let subtotal = 0;
     const orderItems = [];
 
@@ -1983,10 +2075,14 @@ app.post('/api/external/purchase', async (req, res) => {
       if (!book) {
         return res.status(404).json({ success: false, error: `Book ${item.book_id} not found` });
       }
-    const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
-      const price = prices[currency] || prices.USD || 0;
-      const quantity = item.quantity || 1;
-      const lineTotal = price * quantity;
+      const prices = typeof book.prices === 'string' ? JSON.parse(book.prices) : (book.prices || {});
+      const basePrice = Number(prices[normalizedCurrency] ?? prices.USD ?? 0);
+      const basePriceUsd = Number(prices.USD ?? 0);
+      const discountPercent = normalizeDiscountPercent(book.discount_percent);
+      const price = discountedAmount(basePrice, discountPercent);
+      const priceUsd = discountedAmount(basePriceUsd, discountPercent);
+      const quantity = Math.max(1, Math.min(99, Number(item.quantity) || 1));
+      const lineTotal = salesRound(price * quantity);
       subtotal += lineTotal;
       orderItems.push({
         id: book.id,
@@ -1994,10 +2090,18 @@ app.post('/api/external/purchase', async (req, res) => {
         author: book.author || '',
         quantity,
         price,
-        currency,
+        price_usd: priceUsd,
+        original_price: basePrice,
+        original_price_usd: basePriceUsd,
+        discount_percent: discountPercent,
+        discount_amount: salesRound(basePrice - price),
+        discount_amount_usd: salesRound(basePriceUsd - priceUsd),
+        line_discount: salesRound((basePrice - price) * quantity),
+        currency: normalizedCurrency,
         line_total: lineTotal
       });
     }
+    subtotal = salesRound(subtotal);
 
     const tax = 0;
     const total = subtotal;
@@ -2021,7 +2125,7 @@ app.post('/api/external/purchase', async (req, res) => {
     const insertResult = await db(TABLES.ORDERS)
       .insert({
         user_id: customer.id,
-        currency,
+        currency: normalizedCurrency,
         subtotal,
         tax,
         total,
