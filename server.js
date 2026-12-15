@@ -103,6 +103,82 @@ function safeJson(value) {
   try { return JSON.parse(value); } catch { return {}; }
 }
 
+// ---- Sales reporting helpers ------------------------------------------------
+// The store is South African, so month/year boundaries are grouped in SAST even
+// though Vercel runs in UTC. Revenue is normalised to USD using the price_usd
+// snapshot written when the order was created.
+const SALES_REPORT_TZ = 'Africa/Johannesburg';
+const SALES_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const SALES_DATE_KEY_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: SALES_REPORT_TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const SALES_YEAR_MONTH_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: SALES_REPORT_TZ,
+  year: 'numeric',
+  month: '2-digit',
+});
+
+function salesRound(value) {
+  return Number((Number(value) || 0).toFixed(2));
+}
+
+function salesDateKey(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : SALES_DATE_KEY_FORMATTER.format(date);
+}
+
+function salesYearMonth(value) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = SALES_YEAR_MONTH_FORMATTER.formatToParts(date);
+  const year = Number(parts.find((part) => part.type === 'year')?.value);
+  const month = Number(parts.find((part) => part.type === 'month')?.value);
+  return Number.isFinite(year) && Number.isFinite(month) ? { year, month } : null;
+}
+
+function salesItemUsd(item, orderCurrency) {
+  const quantity = Math.max(1, Number(item.quantity) || 1);
+  const priceUsd = Number(item.price_usd);
+  if (Number.isFinite(priceUsd) && priceUsd > 0) return salesRound(priceUsd * quantity);
+  const price = Number(item.price);
+  const currency = String(item.currency || orderCurrency || 'USD').toUpperCase();
+  const rate = Number(payfast.RATES[currency] || 1);
+  if (Number.isFinite(price) && price > 0) return salesRound((price / rate) * quantity);
+  return 0;
+}
+
+function salesOrderUsd(order) {
+  const items = parseItems(order.items);
+  const itemsUsd = items.reduce((sum, item) => sum + salesItemUsd(item, order.currency), 0);
+  if (itemsUsd > 0) return salesRound(itemsUsd);
+  const total = Number(order.total) || 0;
+  const rate = Number(payfast.RATES[String(order.currency || 'USD').toUpperCase()] || 1);
+  return salesRound(total / rate);
+}
+
+function salesEmptyBucket() {
+  return { revenue: 0, orders: 0, units: 0 };
+}
+
+function salesAddBucket(bucket, revenue, units) {
+  bucket.revenue += revenue;
+  bucket.orders += 1;
+  bucket.units += units;
+}
+
+function salesFinalizeBucket(bucket) {
+  const revenue = salesRound(bucket.revenue);
+  return {
+    revenue,
+    orders: bucket.orders,
+    units: bucket.units,
+    average_order: bucket.orders ? salesRound(revenue / bucket.orders) : 0,
+  };
+}
+
 // Middleware
 app.use(cors({
   origin: true, // Allow all origins
@@ -224,7 +300,9 @@ app.get('/api', (req, res) => {
       // Public endpoints (no auth required)
       books: '/api/public/books',
       bookDetail: '/api/public/books/:id',
-      bookCategories: '/api/public/categories'
+      bookCategories: '/api/public/categories',
+      // Admin analytics (Bearer admin token required)
+      sales: '/api/admin/sales'
     }
   });
 });
@@ -999,6 +1077,230 @@ app.get('/api/books', requireAdmin, async (req, res) => {
   } catch (error) {
     console.error('Error listing books:', error);
     res.status(500).json({ success: false, error: 'Failed to list books' });
+  }
+});
+
+// Detailed sales report (admin only). Only paid/completed orders count. Revenue
+// is USD-normalised; dates are grouped in Africa/Johannesburg.
+app.get('/api/admin/sales', requireAdmin, async (req, res) => {
+  try {
+    const now = new Date();
+    const current = salesYearMonth(now) || { year: now.getUTCFullYear(), month: now.getUTCMonth() + 1 };
+    const requestedYear = Math.min(2100, Math.max(2000, Number(req.query.year) || current.year));
+    const currentDateKey = salesDateKey(now);
+    const previousMonthDate = new Date(Date.UTC(current.year, current.month - 2, 1));
+    const previousMonth = salesYearMonth(previousMonthDate) || { year: current.year, month: current.month };
+
+    const orders = await db(TABLES.ORDERS)
+      .where('status', 'completed')
+      .orderBy('created_at', 'desc');
+    const books = await db(TABLES.ITEMS).select('id', 'name', 'author', 'cover_path');
+    const bookById = new Map(books.map((book) => [Number(book.id), book]));
+
+    const userIds = [...new Set(orders.map((order) => Number(order.user_id)).filter(Boolean))];
+    const users = userIds.length
+      ? await db(TABLES.USERS)
+          .whereIn('id', userIds)
+          .select('id', 'email', 'first_name', 'last_name', 'username')
+      : [];
+    const userById = new Map(users.map((user) => [Number(user.id), user]));
+
+    const allTime = salesEmptyBucket();
+    const today = salesEmptyBucket();
+    const thisMonth = salesEmptyBucket();
+    const lastMonth = salesEmptyBucket();
+    const thisYear = salesEmptyBucket();
+    const lastYear = salesEmptyBucket();
+    const byYear = new Map();
+    const byMonth = new Map();
+    const byCurrency = new Map();
+    const byBook = new Map();
+    const recentOrders = [];
+
+    for (const order of orders) {
+      const saleDate = new Date(order.completed_at || order.created_at);
+      const ym = salesYearMonth(saleDate);
+      if (!ym) continue;
+
+      const orderItems = parseItems(order.items);
+      const units = orderItems.reduce(
+        (sum, item) => sum + Math.max(1, Number(item.quantity) || 1),
+        0
+      );
+      const revenueUsd = salesOrderUsd(order);
+      const orderCurrency = String(order.currency || 'USD').toUpperCase();
+      const isToday = salesDateKey(saleDate) === currentDateKey;
+      const isThisMonth = ym.year === current.year && ym.month === current.month;
+      const isLastMonth = ym.year === previousMonth.year && ym.month === previousMonth.month;
+      const isThisYear = ym.year === current.year;
+      const isLastYear = ym.year === current.year - 1;
+
+      salesAddBucket(allTime, revenueUsd, units);
+      if (isToday) salesAddBucket(today, revenueUsd, units);
+      if (isThisMonth) salesAddBucket(thisMonth, revenueUsd, units);
+      if (isLastMonth) salesAddBucket(lastMonth, revenueUsd, units);
+      if (isThisYear) salesAddBucket(thisYear, revenueUsd, units);
+      if (isLastYear) salesAddBucket(lastYear, revenueUsd, units);
+
+      const yearBucket = byYear.get(ym.year) || salesEmptyBucket();
+      salesAddBucket(yearBucket, revenueUsd, units);
+      byYear.set(ym.year, yearBucket);
+
+      const monthKey = `${ym.year}-${String(ym.month).padStart(2, '0')}`;
+      const monthBucket = byMonth.get(monthKey) || {
+        ...salesEmptyBucket(),
+        year: ym.year,
+        month: ym.month,
+      };
+      salesAddBucket(monthBucket, revenueUsd, units);
+      byMonth.set(monthKey, monthBucket);
+
+      const currencyBucket = byCurrency.get(orderCurrency) || {
+        currency: orderCurrency,
+        orders: 0,
+        units: 0,
+        gross: 0,
+        revenue_usd: 0,
+      };
+      currencyBucket.orders += 1;
+      currencyBucket.units += units;
+      currencyBucket.gross += Number(order.total) || 0;
+      currencyBucket.revenue_usd += revenueUsd;
+      byCurrency.set(orderCurrency, currencyBucket);
+
+      for (const item of orderItems) {
+        const bookId = Number(item.id);
+        if (!bookId) continue;
+        const quantity = Math.max(1, Number(item.quantity) || 1);
+        const itemRevenue = salesItemUsd(item, order.currency);
+        const book = byBook.get(bookId) || {
+          id: bookId,
+          title: item.title || `Book ${bookId}`,
+          author: item.author || '',
+          cover_path: item.cover_path || null,
+          units: 0,
+          revenue: 0,
+          this_month_units: 0,
+          this_month_revenue: 0,
+          this_year_units: 0,
+          this_year_revenue: 0,
+          last_sold_at: null,
+          orderIds: new Set(),
+        };
+        const currentBook = bookById.get(bookId);
+        if (currentBook) {
+          book.title = currentBook.name || book.title;
+          book.author = currentBook.author || book.author;
+          book.cover_path = currentBook.cover_path || book.cover_path;
+        }
+        book.units += quantity;
+        book.revenue += itemRevenue;
+        book.orderIds.add(order.id);
+        if (isThisMonth) {
+          book.this_month_units += quantity;
+          book.this_month_revenue += itemRevenue;
+        }
+        if (isThisYear) {
+          book.this_year_units += quantity;
+          book.this_year_revenue += itemRevenue;
+        }
+        if (!book.last_sold_at || saleDate > new Date(book.last_sold_at)) {
+          book.last_sold_at = saleDate.toISOString();
+        }
+        byBook.set(bookId, book);
+      }
+
+      const user = userById.get(Number(order.user_id));
+      recentOrders.push({
+        id: order.id,
+        date: saleDate.toISOString(),
+        delivery_email: order.delivery_email || null,
+        customer_email: user?.email || null,
+        customer_name:
+          [user?.first_name, user?.last_name].filter(Boolean).join(' ') ||
+          user?.username ||
+          null,
+        currency: orderCurrency,
+        total: Number(order.total) || 0,
+        units,
+        items_count: orderItems.length,
+        payment_method: order.payment_method || null,
+      });
+    }
+
+    const byMonthRows = Array.from({ length: 12 }, (_, index) => {
+      const month = index + 1;
+      const key = `${requestedYear}-${String(month).padStart(2, '0')}`;
+      const bucket = byMonth.get(key) || salesEmptyBucket();
+      return {
+        year: requestedYear,
+        month,
+        label: `${SALES_MONTHS_SHORT[index]} ${requestedYear}`,
+        ...salesFinalizeBucket(bucket),
+      };
+    });
+
+    const byYearRows = [...byYear.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([year, bucket]) => ({ year, ...salesFinalizeBucket(bucket) }));
+
+    const topBooks = [...byBook.values()]
+      .map((book) => ({
+        id: book.id,
+        title: book.title,
+        author: book.author,
+        cover_path: book.cover_path,
+        units: book.units,
+        orders: book.orderIds.size,
+        revenue: salesRound(book.revenue),
+        this_month_units: book.this_month_units,
+        this_month_revenue: salesRound(book.this_month_revenue),
+        this_year_units: book.this_year_units,
+        this_year_revenue: salesRound(book.this_year_revenue),
+        last_sold_at: book.last_sold_at,
+      }))
+      .sort((a, b) => b.units - a.units || b.revenue - a.revenue);
+
+    const currencyRows = [...byCurrency.values()]
+      .map((bucket) => ({
+        ...bucket,
+        gross: salesRound(bucket.gross),
+        revenue_usd: salesRound(bucket.revenue_usd),
+      }))
+      .sort((a, b) => b.orders - a.orders || b.gross - a.gross);
+
+    const availableYears = [...new Set([...byYearRows.map((row) => row.year), current.year])]
+      .sort((a, b) => b - a);
+
+    recentOrders.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+    res.json({
+      success: true,
+      data: {
+        currency: 'USD',
+        timezone: SALES_REPORT_TZ,
+        generated_at: now.toISOString(),
+        current_year: current.year,
+        selected_year: requestedYear,
+        available_years: availableYears,
+        summary: {
+          today: salesFinalizeBucket(today),
+          this_month: salesFinalizeBucket(thisMonth),
+          last_month: salesFinalizeBucket(lastMonth),
+          this_year: salesFinalizeBucket(thisYear),
+          last_year: salesFinalizeBucket(lastYear),
+          all_time: salesFinalizeBucket(allTime),
+        },
+        by_month: byMonthRows,
+        by_year: byYearRows,
+        top_books: topBooks,
+        by_currency: currencyRows,
+        recent_orders: recentOrders.slice(0, 20),
+      },
+    });
+  } catch (error) {
+    console.error('Error building sales report:', error);
+    res.status(500).json({ success: false, error: 'Failed to build sales report' });
   }
 });
 
