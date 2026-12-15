@@ -40,14 +40,23 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-function purchasesUrl() {
+function frontendBase() {
   const configured = (process.env.FRONTEND_URL || '').replace(/\/+$/, '');
-  const base =
-    !configured || configured === 'https://ticu.vercel.app'
-      ? 'https://ticu-frontend.vercel.app'
-      : configured;
-  return `${base}/auth/purchases`;
+  return !configured || configured === 'https://ticu.vercel.app'
+    ? 'https://ticu-frontend.vercel.app'
+    : configured;
 }
+
+function purchasesUrl() {
+  return `${frontendBase()}/auth/purchases`;
+}
+
+function adminUrl() {
+  return `${frontendBase()}/admin`;
+}
+
+const ADMIN_NOTIFICATION_EMAIL =
+  process.env.ADMIN_NOTIFICATION_EMAIL || 'rakesh@joyministries.co.za';
 
 function money(value, currency) {
   const amount = Number(value) || 0;
@@ -323,4 +332,166 @@ async function sendPurchaseEmail({ order, user, items, booksById }) {
   }
 }
 
-module.exports = { sendPurchaseEmail, isConfigured };
+/**
+ * Internal merchant alert. Sent to ADMIN_NOTIFICATION_EMAIL for every completed
+ * purchase. Deliberately has no PDF attachments — it is a purchase-details
+ * notification, not a second buyer receipt.
+ */
+async function sendAdminPurchaseNotification({ order, user, items }) {
+  const to = ADMIN_NOTIFICATION_EMAIL;
+  if (!to) return { sent: false, reason: 'no-recipient' };
+
+  const transport = getTransporter();
+  if (!transport) {
+    console.log(
+      `[email] admin purchase notification deferred (SMTP not configured) — order ${order?.id}`
+    );
+    return { sent: false, reason: 'not-configured' };
+  }
+
+  const from = process.env.SMTP_FROM || process.env.SMTP_USER;
+  const receipt = receiptModel(order, items);
+  const receiptDateValue = receiptDate(order);
+  const billedTo =
+    [user?.first_name, user?.last_name].filter(Boolean).join(' ') ||
+    user?.username ||
+    user?.email ||
+    'Unknown buyer';
+  const buyerEmail = user?.email || 'Unknown';
+  const deliveryEmail = order?.delivery_email || user?.email || 'Unknown';
+  const paymentMethod = order?.payment_method
+    ? String(order.payment_method)
+        .replace(/[_-]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+    : 'PayFast';
+  const adminLink = adminUrl();
+
+  const itemLines = receipt.rows.map((row) => {
+    const qty = row.quantity > 1 ? ` × ${row.quantity}` : '';
+    const discount =
+      row.discount > 0 ? ` (discount ${money(row.discount, receipt.currency)})` : '';
+    return `${row.title}${qty} — ${money(row.lineTotal, receipt.currency)}${discount}`;
+  });
+
+  const text = [
+    `New TICU purchase — order #${order.id}`,
+    receiptDateValue ? `Date: ${receiptDateValue}` : null,
+    `Buyer: ${billedTo} <${buyerEmail}>`,
+    `Delivery email: ${deliveryEmail}`,
+    `Payment method: ${paymentMethod}`,
+    `Payment reference: ${order.payment_reference || '—'}`,
+    '',
+    'Items:',
+    ...itemLines.map((line) => `- ${line}`),
+    '',
+    `Items total: ${money(receipt.itemsTotal, receipt.currency)}`,
+    receipt.discountTotal > 0
+      ? `Discount: -${money(receipt.discountTotal, receipt.currency)}`
+      : null,
+    `Subtotal: ${money(receipt.subtotal, receipt.currency)}`,
+    `Tax: ${money(receipt.tax, receipt.currency)}`,
+    `Total paid: ${money(receipt.total, receipt.currency)}`,
+    '',
+    `Admin: ${adminLink}`,
+    '',
+    `This alert is sent to ${to} for every completed TICU purchase.`,
+  ].filter((line) => line != null);
+
+  const rowsHtml = receipt.rows
+    .map((row) => {
+      const price =
+        row.discount > 0
+          ? `<s>${escapeHtml(money(row.originalUnit, receipt.currency))}</s> ${escapeHtml(
+              money(row.unit, receipt.currency)
+            )}`
+          : escapeHtml(money(row.unit, receipt.currency));
+      return `
+        <tr>
+          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;">${escapeHtml(row.title)}</td>
+          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:center;">${row.quantity}</td>
+          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;white-space:nowrap;">${price}</td>
+          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;white-space:nowrap;">${escapeHtml(
+            money(row.lineTotal, receipt.currency)
+          )}</td>
+        </tr>`;
+    })
+    .join('');
+
+  const summaryRows = [
+    `<tr><td style="padding:3px 6px;color:#4b5563;">Items total</td><td style="padding:3px 6px;text-align:right;">${escapeHtml(
+      money(receipt.itemsTotal, receipt.currency)
+    )}</td></tr>`,
+    receipt.discountTotal > 0
+      ? `<tr><td style="padding:3px 6px;color:#4b5563;">Discount</td><td style="padding:3px 6px;text-align:right;color:#047857;">-${escapeHtml(
+          money(receipt.discountTotal, receipt.currency)
+        )}</td></tr>`
+      : '',
+    `<tr><td style="padding:3px 6px;color:#4b5563;">Subtotal</td><td style="padding:3px 6px;text-align:right;">${escapeHtml(
+      money(receipt.subtotal, receipt.currency)
+    )}</td></tr>`,
+    `<tr><td style="padding:3px 6px;color:#4b5563;">Tax</td><td style="padding:3px 6px;text-align:right;">${escapeHtml(
+      money(receipt.tax, receipt.currency)
+    )}</td></tr>`,
+    `<tr><td style="padding:9px 6px;border-top:2px solid #111827;font-weight:700;">Total paid</td><td style="padding:9px 6px;border-top:2px solid #111827;text-align:right;font-weight:700;">${escapeHtml(
+      money(receipt.total, receipt.currency)
+    )}</td></tr>`,
+  ].join('');
+
+  const html = `
+    <div style="font-family:Arial,Helvetica,sans-serif;color:#111827;max-width:640px;margin:0 auto;">
+      <div style="border-bottom:3px solid #111827;padding-bottom:12px;margin-bottom:18px;">
+        <div style="font-size:22px;font-weight:700;letter-spacing:.02em;">TICU Online Store</div>
+        <div style="font-size:12px;color:#4b5563;margin-top:4px;">New purchase notification</div>
+      </div>
+
+      <h1 style="font-size:20px;margin:0 0 6px;">New purchase — order #${escapeHtml(order.id)}</h1>
+      ${receiptDateValue ? `<p style="margin:0 0 14px;color:#4b5563;font-size:13px;">${escapeHtml(receiptDateValue)}</p>` : ''}
+
+      <table style="width:100%;font-size:13px;margin-bottom:18px;">
+        <tr><td style="color:#4b5563;padding:2px 0;">Buyer</td><td style="padding:2px 0;">${escapeHtml(billedTo)} &lt;${escapeHtml(buyerEmail)}&gt;</td></tr>
+        <tr><td style="color:#4b5563;padding:2px 0;">Delivery email</td><td style="padding:2px 0;">${escapeHtml(deliveryEmail)}</td></tr>
+        <tr><td style="color:#4b5563;padding:2px 0;">Payment method</td><td style="padding:2px 0;">${escapeHtml(paymentMethod)}</td></tr>
+        <tr><td style="color:#4b5563;padding:2px 0;">Reference</td><td style="padding:2px 0;">${escapeHtml(order.payment_reference || '—')}</td></tr>
+      </table>
+
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead>
+          <tr style="background:#f3f4f6;">
+            <th style="padding:8px 6px;text-align:left;border-bottom:2px solid #111827;">Book</th>
+            <th style="padding:8px 6px;text-align:center;border-bottom:2px solid #111827;">Qty</th>
+            <th style="padding:8px 6px;text-align:right;border-bottom:2px solid #111827;">Price</th>
+            <th style="padding:8px 6px;text-align:right;border-bottom:2px solid #111827;">Total</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+
+      <table style="width:100%;font-size:13px;margin-top:14px;">
+        ${summaryRows}
+      </table>
+
+      <p style="margin-top:20px;"><a href="${escapeHtml(adminLink)}" style="color:#0369a1;">Open the admin dashboard</a></p>
+      <p style="font-size:12px;color:#6b7280;">This alert is sent to ${escapeHtml(to)} for every completed TICU purchase.</p>
+    </div>
+  `;
+
+  try {
+    await transport.sendMail({
+      from,
+      to,
+      subject: `New TICU purchase — order #${order.id}`,
+      text: text.join('\n'),
+      html,
+    });
+    console.log(`[email] admin purchase notification sent for order ${order?.id} to ${to}`);
+    return { sent: true, to };
+  } catch (error) {
+    console.error(
+      `[email] admin purchase notification failed for order ${order?.id}:`,
+      error.message
+    );
+    return { sent: false, reason: 'send-failed' };
+  }
+}
+
+module.exports = { sendPurchaseEmail, sendAdminPurchaseNotification, isConfigured };

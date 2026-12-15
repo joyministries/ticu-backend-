@@ -11,7 +11,7 @@ const fs = require('fs');
 const os = require('os');
 const payfast = require('./payfast');
 const downloads = require('./downloads');
-const { sendPurchaseEmail } = require('./email');
+const { sendPurchaseEmail, sendAdminPurchaseNotification } = require('./email');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -1507,26 +1507,43 @@ app.delete('/api/books/:id', requireAdmin, async (req, res) => {
  * admin marks an order completed. Never throws into the payment path.
  */
 async function sendOrderEmailIfNeeded(order) {
-  if (!order || String(order.status) !== 'completed' || order.email_sent_at) {
-    return { sent: false, reason: 'not-eligible' };
+  if (!order || String(order.status) !== 'completed') {
+    return { sent: false, adminSent: false, reason: 'not-eligible' };
   }
   try {
     const user = await db(TABLES.USERS).where('id', order.user_id).first();
-    if (!user) return { sent: false, reason: 'no-user' };
+    if (!user) return { sent: false, adminSent: false, reason: 'no-user' };
 
     const items = parseItems(order.items);
     const ids = items.map((item) => item.id).filter((id) => Number.isFinite(Number(id)));
     const books = ids.length ? await db(TABLES.ITEMS).whereIn('id', ids) : [];
     const booksById = Object.fromEntries(books.map((book) => [book.id, book]));
 
-    const result = await sendPurchaseEmail({ order, user, items, booksById });
-    if (result.sent) {
+    const buyerResult = order.email_sent_at
+      ? { sent: false, reason: 'already-sent' }
+      : await sendPurchaseEmail({ order, user, items, booksById });
+    if (buyerResult.sent) {
       await db(TABLES.ORDERS).where('id', order.id).update({ email_sent_at: new Date() });
     }
-    return result;
+
+    const adminResult = order.admin_notified_at
+      ? { sent: false, reason: 'already-sent' }
+      : await sendAdminPurchaseNotification({ order, user, items });
+    if (adminResult.sent) {
+      await db(TABLES.ORDERS).where('id', order.id).update({ admin_notified_at: new Date() });
+    }
+
+    return {
+      sent: buyerResult.sent,
+      adminSent: adminResult.sent,
+      buyerReason: buyerResult.reason,
+      adminReason: adminResult.reason,
+      attachments: buyerResult.attachments,
+      skipped: buyerResult.skipped,
+    };
   } catch (error) {
     console.error(`Purchase email failed for order ${order?.id}:`, error.message);
-    return { sent: false, reason: 'send-failed' };
+    return { sent: false, adminSent: false, reason: 'send-failed' };
   }
 }
 
