@@ -1,16 +1,17 @@
 /**
- * Signed download tokens + private ebook path resolution.
+ * Signed, short-lived ebook access tokens + private ebook path resolution.
  *
  * The PDFs live in ./private/ebooks and are never served statically. The only
- * way to read one is a token minted after the library row says the buyer paid.
- * Tokens are HMAC-signed and short-lived, so a link can be emailed safely.
+ * way to read one is a signed token minted after the library row and purchase
+ * license say the buyer paid. Tokens expire after 5 minutes. Download tokens
+ * also carry a one-time jti that is consumed atomically in the database.
  */
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
 const PRIVATE_DIR = path.join(__dirname, 'private', 'ebooks');
-const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 function secret() {
   return (
@@ -31,22 +32,41 @@ function timingSafeEqual(a, b) {
   return crypto.timingSafeEqual(left, right);
 }
 
-/** Mint a token that grants one user access to one book until `expires`. */
+/**
+ * Mint a signed token and return it together with its jti/payload so the
+ * caller can persist the token row used for single-use enforcement.
+ */
+function signAccessToken(opts = {}) {
+  const ttlMs = opts.ttlMs == null ? DEFAULT_TTL_MS : Number(opts.ttlMs);
+  const jti = opts.jti || crypto.randomBytes(24).toString('base64url');
+  const payload = {
+    u: Number(opts.userId),
+    b: Number(opts.bookId),
+    o: opts.orderId == null ? null : Number(opts.orderId),
+    l: opts.licenseId == null ? null : Number(opts.licenseId),
+    p: opts.purpose || 'download',
+    s: opts.sessionId || null,
+    j: jti,
+    e: Date.now() + ttlMs,
+  };
+  const encoded = base64url(JSON.stringify(payload));
+  const signature = crypto.createHmac('sha256', secret()).update(encoded).digest('base64url');
+  return {
+    token: `${encoded}.${signature}`,
+    jti,
+    payload,
+    expiresAt: payload.e,
+  };
+}
+
+/** Backwards-compatible helper for callers that only need the token string. */
 function signDownloadToken(userId, bookId, ttlMs = DEFAULT_TTL_MS) {
-  const payload = base64url(
-    JSON.stringify({
-      u: Number(userId),
-      b: Number(bookId),
-      e: Date.now() + Number(ttlMs)
-    })
-  );
-  const signature = crypto.createHmac('sha256', secret()).update(payload).digest('base64url');
-  return `${payload}.${signature}`;
+  return signAccessToken({ userId, bookId, purpose: 'download', ttlMs }).token;
 }
 
 /**
- * Verify a token. Returns the payload when valid and, when `bookId` is given,
- * when it was minted for that exact book. Returns null otherwise.
+ * Verify a token signature/expiry. Returns the payload when valid and, when
+ * `bookId` is given, when it was minted for that exact book. Returns null otherwise.
  */
 function verifyDownloadToken(token, bookId) {
   const parts = String(token || '').split('.');
@@ -100,6 +120,7 @@ function tokenUrl(kind, bookId, token) {
 module.exports = {
   PRIVATE_DIR,
   DEFAULT_TTL_MS,
+  signAccessToken,
   signDownloadToken,
   verifyDownloadToken,
   privatePdfPath,
