@@ -1925,7 +1925,7 @@ async function sendOrderEmailIfNeeded(order) {
 
     const buyerResult = order.email_sent_at
       ? { sent: false, reason: 'already-sent' }
-      : await sendPurchaseEmail({ order, user, items, booksById });
+      : await sendPurchaseEmail({ db, order, user, items, booksById });
     if (buyerResult.sent) {
       await db(TABLES.ORDERS).where('id', order.id).update({ email_sent_at: new Date() });
     }

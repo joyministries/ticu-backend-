@@ -296,3 +296,79 @@ test('license device limit and revocation are enforced', async () => {
 after(async () => {
   await db.destroy();
 });
+
+test('email delivery reserves and releases download slots', async () => {
+  const s = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  let uid = null;
+  let lid = null;
+  try {
+    const [userResult] = await db('ticu_users').insert({
+      username: `limit-email-${s}`.slice(0, 50),
+      email: `limit-email-${s}@example.test`,
+      password_hash: 'not-a-real-hash',
+      first_name: 'Limit',
+      last_name: 'Email',
+      role: 'user',
+      is_active: true,
+    });
+    uid = userResult;
+    const book = await db('ticu_items').select('id').orderBy('id', 'asc').first();
+    const [licenseResult] = await db('ticu_book_licenses').insert({
+      purchase_id: null,
+      user_id: uid,
+      book_id: book.id,
+      license_key: crypto.randomBytes(24).toString('hex'),
+      download_count: 0,
+      max_downloads: 2,
+      max_devices: 3,
+      status: 'active',
+    });
+    lid = licenseResult;
+
+    const first = await licenses.reserveDownloadSlot(db, {
+      licenseId: lid,
+      userId: uid,
+      bookId: book.id,
+    });
+    assert.equal(first.downloadNumber, 1);
+
+    const second = await licenses.reserveDownloadSlot(db, {
+      licenseId: lid,
+      userId: uid,
+      bookId: book.id,
+    });
+    assert.equal(second.downloadNumber, 2);
+
+    await assert.rejects(
+      () =>
+        licenses.reserveDownloadSlot(db, {
+          licenseId: lid,
+          userId: uid,
+          bookId: book.id,
+        }),
+      (error) => error.code === 'DOWNLOAD_LIMIT_REACHED'
+    );
+
+    // A failed email releases the slot it reserved.
+    await licenses.releaseDownloadSlot(db, lid);
+    let license = await db('ticu_book_licenses').where({ id: lid }).first();
+    assert.equal(Number(license.download_count), 1);
+
+    const third = await licenses.reserveDownloadSlot(db, {
+      licenseId: lid,
+      userId: uid,
+      bookId: book.id,
+    });
+    assert.equal(third.downloadNumber, 2);
+    license = await db('ticu_book_licenses').where({ id: lid }).first();
+    assert.equal(Number(license.download_count), 2);
+  } finally {
+    if (lid) {
+      await db('ticu_download_tokens').where({ license_id: lid }).del();
+      await db('ticu_license_devices').where({ license_id: lid }).del();
+      await db('ticu_download_logs').where({ license_id: lid }).del();
+      await db('ticu_book_licenses').where({ id: lid }).del();
+    }
+    if (uid) await db('ticu_users').where({ id: uid }).del();
+  }
+});
