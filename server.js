@@ -914,26 +914,44 @@ app.post('/api/auth/login', async (req, res) => {
     const { email, password } = req.body;
 
     if (!email || !password) {
-      return res.status(400).json({ success: false, error: 'Email and password are required' });
+      return res.status(400).json({
+        success: false,
+        code: 'MISSING_CREDENTIALS',
+        error: 'Please enter both your email address and password.',
+      });
     }
+
+    const normalizedEmail = String(email).trim();
 
     // Find user by email
     const user = await db(TABLES.USERS)
-      .where('email', email)
+      .where('email', normalizedEmail)
       .first();
 
     if (!user) {
-      return res.status(401).json({ success: false, error: 'Invalid email or password' });
+      return res.status(401).json({
+        success: false,
+        code: 'EMAIL_NOT_FOUND',
+        error: 'No account was found for that email address.',
+      });
     }
 
     // Check password
     const validPassword = await bcrypt.compare(password, user.password_hash);
     if (!validPassword) {
-      return res.status(401).json({ success: false, error: 'Invalid email or password' });
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_PASSWORD',
+        error: 'Incorrect password. Please check it and try again.',
+      });
     }
 
     if (!user.is_active) {
-      return res.status(403).json({ success: false, error: 'Account is deactivated' });
+      return res.status(403).json({
+        success: false,
+        code: 'ACCOUNT_INACTIVE',
+        error: 'This account has been deactivated. Please contact an administrator.',
+      });
     }
 
     // Generate JWT token
