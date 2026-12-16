@@ -1,12 +1,11 @@
 const fs = require('fs');
 const nodemailer = require('nodemailer');
+const { PDFDocument, StandardFonts, rgb } = require('@cantoo/pdf-lib');
 const downloads = require('./downloads');
+const licenses = require('./licenses');
+const { protectPdf } = require('./pdf-protect');
 
 let transporter = null;
-
-// Keep the raw attachment total below the common 25 MB mailbox limit once
-// base64 encoding is applied. Larger files stay available in My Purchases.
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 function isConfigured() {
   return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
@@ -44,11 +43,13 @@ const STOREFRONT_ORIGIN = 'https://www.ticuonlinestore.com';
 
 function frontendBase() {
   const configured = (process.env.FRONTEND_URL || '').replace(/\/+$/, '');
-  if (
+  const placeholder =
     !configured ||
     configured === 'https://ticu-frontend.vercel.app' ||
-    configured === 'https://ticu.vercel.app'
-  ) {
+    configured === 'https://ticu.vercel.app' ||
+    configured === 'https://your-frontend.vercel.app';
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(configured);
+  if (placeholder || (process.env.NODE_ENV === 'production' && local)) {
     return STOREFRONT_ORIGIN;
   }
   return configured;
@@ -106,53 +107,6 @@ function receiptDate(order) {
   }
 }
 
-/**
- * Resolve the private PDFs for the purchased books. Only files that exist and
- * fit inside the attachment budget are included. Missing or oversized files
- * never prevent the receipt email from being sent.
- */
-function buildAttachments(items, booksById) {
-  const attachments = [];
-  const seen = new Set();
-  let skipped = 0;
-  let totalBytes = 0;
-
-  for (const item of items || []) {
-    const bookId = Number(item.id);
-    if (!bookId || seen.has(bookId)) continue;
-    seen.add(bookId);
-
-    const book = booksById?.[bookId] || booksById?.[String(bookId)];
-    const file = downloads.privatePdfPath(book);
-    if (!file) {
-      skipped += 1;
-      continue;
-    }
-
-    try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile() || stat.size <= 0) {
-        skipped += 1;
-        continue;
-      }
-      if (totalBytes + stat.size > MAX_ATTACHMENT_BYTES) {
-        skipped += 1;
-        continue;
-      }
-      totalBytes += stat.size;
-      attachments.push({
-        filename: safePdfName(item.title || book?.name),
-        path: file,
-        contentType: 'application/pdf',
-      });
-    } catch (error) {
-      skipped += 1;
-    }
-  }
-
-  return { attachments, skipped, totalBytes };
-}
-
 function receiptModel(order, items) {
   const currency = order?.currency || 'USD';
   const rows = (items || []).map((item) => {
@@ -181,7 +135,271 @@ function receiptModel(order, items) {
   return { currency, rows, itemsTotal, discountTotal, subtotal, tax, total };
 }
 
-async function sendPurchaseEmail({ order, user, items, booksById }) {
+function pdfSafe(value) {
+  return String(value == null ? '' : value)
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7E]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function truncatePdfText(text, font, size, maxWidth) {
+  const value = pdfSafe(text);
+  try {
+    if (font.widthOfTextAtSize(value, size) <= maxWidth) return value;
+    let low = 0;
+    let high = value.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (font.widthOfTextAtSize(`${value.slice(0, mid)}...`, size) <= maxWidth) low = mid;
+      else high = mid - 1;
+    }
+    return `${value.slice(0, Math.max(0, low))}...`;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Build the itemized receipt PDF attached to buyer emails. Ebook PDFs are never
+ * attached raw: each attached book copy is watermarked/encrypted and consumes
+ * one of the purchase's download slots.
+ */
+async function buildReceiptAttachment({
+  order,
+  user,
+  to,
+  receipt,
+  receiptDateValue,
+  billedTo,
+  paymentMethod,
+}) {
+  try {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const bold = await doc.embedFont(StandardFonts.HelveticaBold);
+    const ink = rgb(0.08, 0.08, 0.09);
+    const gray = rgb(0.35, 0.38, 0.42);
+    const lineColor = rgb(0.85, 0.83, 0.78);
+    const pageWidth = 595.28;
+    const pageHeight = 841.89;
+    let page = doc.addPage([pageWidth, pageHeight]);
+    let y = pageHeight - 48;
+
+    const newPage = () => {
+      page = doc.addPage([pageWidth, pageHeight]);
+      y = pageHeight - 48;
+    };
+    const ensureSpace = (height) => {
+      if (y - height < 64) newPage();
+    };
+    const draw = (text, x, size = 9, isBold = false, color = ink) => {
+      page.drawText(pdfSafe(text), {
+        x,
+        y,
+        size,
+        font: isBold ? bold : font,
+        color,
+      });
+    };
+
+    draw('TICU Online Store', 48, 18, true);
+    y -= 16;
+    draw('Team Impact Christian University', 48, 9, false, gray);
+    y -= 26;
+    draw(`Receipt for order #${order.id}`, 48, 14, true);
+    y -= 17;
+    if (receiptDateValue) {
+      draw(receiptDateValue, 48, 9, false, gray);
+      y -= 14;
+    }
+    y -= 6;
+    draw(`Billed to: ${billedTo}`, 48, 9);
+    y -= 13;
+    draw(`Delivery email: ${to}`, 48, 9);
+    y -= 13;
+    draw(`Payment method: ${paymentMethod}`, 48, 9);
+    y -= 22;
+
+    draw('Book', 48, 9, true);
+    draw('Qty', 372, 9, true);
+    draw('Price', 410, 9, true);
+    draw('Total', 500, 9, true);
+    y -= 6;
+    page.drawLine({
+      start: { x: 48, y },
+      end: { x: pageWidth - 48, y },
+      thickness: 1,
+      color: ink,
+    });
+    y -= 15;
+
+    for (const row of receipt.rows) {
+      ensureSpace(18);
+      const title = truncatePdfText(row.title, font, 9, 310);
+      draw(title, 48, 9);
+      draw(String(row.quantity), 378, 9);
+      draw(money(row.unit, receipt.currency), 410, 9);
+      draw(money(row.lineTotal, receipt.currency), 500, 9);
+      y -= 14;
+    }
+
+    ensureSpace(80);
+    y -= 4;
+    page.drawLine({
+      start: { x: 48, y },
+      end: { x: pageWidth - 48, y },
+      thickness: 0.7,
+      color: lineColor,
+    });
+    y -= 16;
+
+    const summary = [
+      ['Items total', money(receipt.itemsTotal, receipt.currency), false],
+      ...(receipt.discountTotal > 0
+        ? [['Discount', `-${money(receipt.discountTotal, receipt.currency)}`, false]]
+        : []),
+      ['Subtotal', money(receipt.subtotal, receipt.currency), false],
+      ['Tax', money(receipt.tax, receipt.currency), false],
+      ['Total paid', money(receipt.total, receipt.currency), true],
+    ];
+    for (const [label, value, strong] of summary) {
+      ensureSpace(16);
+      draw(label, 390, 9, strong, strong ? ink : gray);
+      draw(value, 500, 9, strong);
+      y -= 14;
+    }
+
+    y -= 14;
+    draw('Download your books from My Purchases (2 downloads per purchase).', 48, 8, false, gray);
+    y -= 12;
+    draw('Each download is watermarked and licensed to your account.', 48, 8, false, gray);
+
+    doc.setTitle(`TICU receipt - order #${order.id}`);
+    doc.setAuthor('TICU Online Store');
+    doc.setSubject(`Receipt for order #${order.id}`);
+    doc.setCreator('TICU Online Store');
+    doc.setProducer('TICU Online Store');
+
+    const bytes = await doc.save();
+    return [
+      {
+        filename: `TICU-receipt-order-${order.id}.pdf`,
+        content: Buffer.from(bytes),
+        contentType: 'application/pdf',
+      },
+    ];
+  } catch (error) {
+    console.error(`[email] receipt PDF failed for order ${order?.id}:`, error.message);
+    return [];
+  }
+}
+
+/**
+ * Build the protected ebook attachments for the delivery email. Each attached
+ * copy is reserved against the purchase license first (so the email attachment
+ * counts as one of the two downloads), rendered with the buyer watermark, and
+ * released again if the email fails to send.
+ */
+async function buildBookAttachments({ db, order, user, to, items, booksById }) {
+  const attachments = [];
+  const reservations = [];
+  const skipped = [];
+  if (!db) return { attachments, reservations, skipped };
+
+  const maxTotalBytes = Number(process.env.EMAIL_MAX_ATTACHMENT_BYTES || 20 * 1024 * 1024);
+  let totalBytes = 0;
+  const seen = new Set();
+  const buyerName =
+    [user?.first_name, user?.last_name].filter(Boolean).join(' ') ||
+    user?.username ||
+    to;
+
+  for (const item of items || []) {
+    const bookId = Number(item.id);
+    if (!Number.isFinite(bookId) || seen.has(bookId)) continue;
+    seen.add(bookId);
+
+    const book = booksById?.[bookId] || booksById?.[String(bookId)];
+    if (!book) {
+      skipped.push({ bookId, reason: 'missing-book' });
+      continue;
+    }
+    const pdfPath = downloads.privatePdfPath(book);
+    if (!pdfPath) {
+      skipped.push({ bookId, reason: 'missing-file' });
+      continue;
+    }
+
+    let license = await db('ticu_book_licenses')
+      .where({ purchase_id: Number(order.id), book_id: bookId })
+      .first();
+    if (!license) {
+      license = await licenses.ensureLicense(db, {
+        userId: order.user_id,
+        bookId,
+        purchaseId: order.id,
+      });
+    }
+
+    let reservation;
+    try {
+      reservation = await licenses.reserveDownloadSlot(db, {
+        licenseId: license.id,
+        userId: order.user_id,
+        bookId,
+      });
+    } catch (error) {
+      skipped.push({ bookId, reason: error.code || 'reserve-failed' });
+      continue;
+    }
+
+    let protectedBytes;
+    try {
+      const source = fs.readFileSync(pdfPath);
+      protectedBytes = await protectPdf(source, {
+        buyerName,
+        buyerEmail: to,
+        purchaseId: order.id,
+        bookTitle: book.name || item.title || 'TICU book',
+        licenseId: license.id,
+        downloadNumber: reservation.downloadNumber,
+        maxDownloads: reservation.license.max_downloads,
+        downloadedAt: new Date(),
+      });
+    } catch (error) {
+      await licenses.releaseDownloadSlot(db, license.id);
+      console.error(
+        `[email] book PDF protection failed for order ${order?.id} book ${bookId}:`,
+        error.message
+      );
+      skipped.push({ bookId, reason: 'protection-failed' });
+      continue;
+    }
+
+    if (totalBytes + protectedBytes.length > maxTotalBytes) {
+      await licenses.releaseDownloadSlot(db, license.id);
+      skipped.push({ bookId, reason: 'email-size-limit' });
+      continue;
+    }
+
+    totalBytes += protectedBytes.length;
+    reservations.push({ licenseId: license.id, bookId });
+    attachments.push({
+      filename: safePdfName(book.name || item.title),
+      content: protectedBytes,
+      contentType: 'application/pdf',
+    });
+  }
+
+  return { attachments, reservations, skipped };
+}
+
+async function sendPurchaseEmail({ db, order, user, items, booksById }) {
   const to = String(order?.delivery_email || user?.email || '').trim();
   if (!to) return { sent: false, reason: 'no-recipient' };
 
@@ -196,7 +414,6 @@ async function sendPurchaseEmail({ order, user, items, booksById }) {
   const from = process.env.SMTP_FROM || process.env.SMTP_USER;
   const url = purchasesUrl();
   const receipt = receiptModel(order, items);
-  const { attachments, skipped } = buildAttachments(items, booksById);
   const receiptDateValue = receiptDate(order);
   const billedTo =
     [user?.first_name, user?.last_name].filter(Boolean).join(' ') ||
@@ -206,79 +423,65 @@ async function sendPurchaseEmail({ order, user, items, booksById }) {
   const paymentMethod = order?.payment_method
     ? String(order.payment_method).replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
     : 'PayFast';
-
-  const bookLines = receipt.rows.map((row) => {
-    const qty = row.quantity > 1 ? ` × ${row.quantity}` : '';
-    return `${row.title}${qty} — ${money(row.lineTotal, receipt.currency)}`;
+  const receiptAttachments = await buildReceiptAttachment({
+    order,
+    user,
+    to,
+    receipt,
+    receiptDateValue,
+    billedTo,
+    paymentMethod,
   });
+  const {
+    attachments: bookAttachments,
+    reservations,
+    skipped,
+  } = await buildBookAttachments({ db, order, user, to, items, booksById });
+  const attachments = [...receiptAttachments, ...bookAttachments];
+  const uniqueBookCount = new Set(
+    (items || []).map((item) => Number(item.id)).filter((id) => Number.isFinite(id))
+  ).size;
+  const allBooksAttached =
+    bookAttachments.length > 0 && bookAttachments.length === uniqueBookCount;
 
-  const receiptText = [
-    `Receipt for order #${order.id}`,
-    receiptDateValue ? `Date: ${receiptDateValue}` : null,
-    `Billed to: ${billedTo}`,
-    `Delivery email: ${to}`,
+  const attachedLines = [];
+  if (allBooksAttached) {
+    attachedLines.push('PDF copies of your books are attached.');
+  } else if (bookAttachments.length > 0) {
+    attachedLines.push('PDF copies of the books still available on your account are attached.');
+  } else {
+    attachedLines.push('Your books are available to read online or download from My Purchases.');
+  }
+  if (receiptAttachments.length > 0) {
+    attachedLines.push(
+      bookAttachments.length > 0
+        ? 'Your itemized receipt PDF is also attached.'
+        : 'Your itemized receipt PDF is attached.'
+    );
+  }
+
+  const text = [
+    'Your books are ready to read online or download.',
     '',
-    'Your books:',
-    ...bookLines.map((line) => `- ${line}`),
+    ...attachedLines,
     '',
-    `Items total: ${money(receipt.itemsTotal, receipt.currency)}`,
-    receipt.discountTotal > 0
-      ? `Discount: -${money(receipt.discountTotal, receipt.currency)}`
-      : null,
-    `Subtotal: ${money(receipt.subtotal, receipt.currency)}`,
-    `Tax: ${money(receipt.tax, receipt.currency)}`,
-    `Total paid: ${money(receipt.total, receipt.currency)}`,
-    `Payment method: ${paymentMethod}`,
-    '',
-    attachments.length > 0 ? 'PDF copies of your books are attached.' : null,
-    skipped > 0
-      ? 'Some books were too large to attach. Download them from My Purchases.'
-      : null,
+    'You can also read your books online anytime from our site. Just click the link below, sign in, and open any book from your purchases:',
     '',
     `Open My Purchases: ${url}`,
     '',
+    "Need another copy? Downloads are limited to two per book. Keep each copy safe, as you won't be able to download it again after that. Reading online is always available, with no limit.",
+    '',
     'Your download links are tied to your TICU account.',
-  ].filter((line) => line != null);
+    '',
+    '© 2026 TICU Online Store. All rights reserved. This book is licensed for your personal use only. Reproducing, sharing, or distributing it without written permission is prohibited.',
+  ].join('\n');
 
-  const rowsHtml = receipt.rows
-    .map((row) => {
-      const price =
-        row.discount > 0
-          ? `<s>${escapeHtml(money(row.originalUnit, receipt.currency))}</s> ${escapeHtml(
-              money(row.unit, receipt.currency)
-            )}`
-          : escapeHtml(money(row.unit, receipt.currency));
-      return `
-        <tr>
-          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;">${escapeHtml(row.title)}</td>
-          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:center;">${row.quantity}</td>
-          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;white-space:nowrap;">${price}</td>
-          <td style="padding:8px 6px;border-bottom:1px solid #e5e7eb;text-align:right;white-space:nowrap;">${escapeHtml(
-            money(row.lineTotal, receipt.currency)
-          )}</td>
-        </tr>`;
-    })
+  const attachedHtml = attachedLines
+    .map(
+      (line) =>
+        `<p style="font-size:14px;line-height:1.6;margin:10px 0;">${escapeHtml(line)}</p>`
+    )
     .join('');
-
-  const summaryRows = [
-    `<tr><td style="padding:3px 6px;color:#4b5563;">Items total</td><td style="padding:3px 6px;text-align:right;">${escapeHtml(
-      money(receipt.itemsTotal, receipt.currency)
-    )}</td></tr>`,
-    receipt.discountTotal > 0
-      ? `<tr><td style="padding:3px 6px;color:#4b5563;">Discount</td><td style="padding:3px 6px;text-align:right;color:#047857;">-${escapeHtml(
-          money(receipt.discountTotal, receipt.currency)
-        )}</td></tr>`
-      : '',
-    `<tr><td style="padding:3px 6px;color:#4b5563;">Subtotal</td><td style="padding:3px 6px;text-align:right;">${escapeHtml(
-      money(receipt.subtotal, receipt.currency)
-    )}</td></tr>`,
-    `<tr><td style="padding:3px 6px;color:#4b5563;">Tax</td><td style="padding:3px 6px;text-align:right;">${escapeHtml(
-      money(receipt.tax, receipt.currency)
-    )}</td></tr>`,
-    `<tr><td style="padding:9px 6px;border-top:2px solid #111827;font-weight:700;">Total paid</td><td style="padding:9px 6px;border-top:2px solid #111827;text-align:right;font-weight:700;">${escapeHtml(
-      money(receipt.total, receipt.currency)
-    )}</td></tr>`,
-  ].join('');
 
   const html = `
     <div style="font-family:Arial,Helvetica,sans-serif;color:#111827;max-width:640px;margin:0 auto;">
@@ -287,36 +490,13 @@ async function sendPurchaseEmail({ order, user, items, booksById }) {
         <div style="font-size:12px;color:#4b5563;margin-top:4px;">Team Impact Christian University</div>
       </div>
 
-      <h1 style="font-size:20px;margin:0 0 6px;">Receipt for order #${escapeHtml(order.id)}</h1>
-      ${receiptDateValue ? `<p style="margin:0 0 14px;color:#4b5563;font-size:13px;">${escapeHtml(receiptDateValue)}</p>` : ''}
-
-      <table style="width:100%;font-size:13px;margin-bottom:18px;">
-        <tr><td style="color:#4b5563;padding:2px 0;">Billed to</td><td style="padding:2px 0;">${escapeHtml(billedTo)}</td></tr>
-        <tr><td style="color:#4b5563;padding:2px 0;">Delivery email</td><td style="padding:2px 0;">${escapeHtml(to)}</td></tr>
-        <tr><td style="color:#4b5563;padding:2px 0;">Payment method</td><td style="padding:2px 0;">${escapeHtml(paymentMethod)}</td></tr>
-      </table>
-
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">
-        <thead>
-          <tr style="background:#f3f4f6;">
-            <th style="padding:8px 6px;text-align:left;border-bottom:2px solid #111827;">Book</th>
-            <th style="padding:8px 6px;text-align:center;border-bottom:2px solid #111827;">Qty</th>
-            <th style="padding:8px 6px;text-align:right;border-bottom:2px solid #111827;">Price</th>
-            <th style="padding:8px 6px;text-align:right;border-bottom:2px solid #111827;">Total</th>
-          </tr>
-        </thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-
-      <table style="width:100%;font-size:13px;margin-top:14px;">
-        ${summaryRows}
-      </table>
-
-      ${attachments.length > 0 ? '<p style="font-size:13px;margin-top:18px;">PDF copies of your books are attached.</p>' : ''}
-      ${skipped > 0 ? '<p style="font-size:13px;color:#b45309;margin-top:8px;">Some books were too large to attach. Download them from My Purchases.</p>' : ''}
-
-      <p style="margin-top:20px;"><a href="${escapeHtml(url)}" style="color:#0369a1;">Open My Purchases</a></p>
-      <p style="font-size:12px;color:#6b7280;">Your download links are tied to your TICU account.</p>
+      <h1 style="font-size:20px;line-height:1.3;margin:0 0 14px;">Your books are ready to read online or download</h1>
+      ${attachedHtml}
+      <p style="font-size:14px;line-height:1.6;margin:14px 0;">You can also read your books online anytime from our site. Just click the link below, sign in, and open any book from your purchases:</p>
+      <p style="margin:20px 0;"><a href="${escapeHtml(url)}" style="display:inline-block;background:#0369a1;color:#ffffff;text-decoration:none;font-weight:700;padding:11px 18px;border-radius:6px;">Open My Purchases</a></p>
+      <p style="font-size:14px;line-height:1.6;margin:14px 0;">Need another copy? Downloads are limited to two per book. Keep each copy safe, as you won't be able to download it again after that. Reading online is always available, with no limit.</p>
+      <p style="font-size:13px;line-height:1.6;margin:14px 0;">Your download links are tied to your TICU account.</p>
+      <p style="font-size:11px;line-height:1.6;color:#6b7280;margin-top:22px;border-top:1px solid #e5e7eb;padding-top:12px;">© 2026 TICU Online Store. All rights reserved. This book is licensed for your personal use only. Reproducing, sharing, or distributing it without written permission is prohibited.</p>
     </div>
   `;
 
@@ -324,17 +504,52 @@ async function sendPurchaseEmail({ order, user, items, booksById }) {
     await transport.sendMail({
       from,
       to,
-      subject: `Your TICU receipt — order #${order.id}`,
-      text: receiptText.join('\n'),
+      subject: 'Your books are ready to read online or download',
+      text,
       html,
       attachments,
     });
+    for (const reservation of reservations) {
+      await licenses.logAttempt(db, {
+        licenseId: reservation.licenseId,
+        userId: order.user_id,
+        bookId: reservation.bookId,
+        purchaseId: order.id,
+        action: 'email_delivery',
+        success: true,
+      });
+    }
     console.log(
-      `[email] receipt sent for order ${order?.id} to ${to} (${attachments.length} attachment(s), ${skipped} skipped)`
+      `[email] purchase email sent for order ${order?.id} to ${to} (${bookAttachments.length} book attachment(s), ${receiptAttachments.length} receipt attachment(s), ${skipped.length} skipped)`
     );
-    return { sent: true, to, attachments: attachments.length, skipped };
+    return {
+      sent: true,
+      to,
+      attachments: attachments.length,
+      booksAttached: bookAttachments.length,
+      skipped: skipped.length,
+    };
   } catch (error) {
     console.error(`[email] send failed for order ${order?.id}:`, error.message);
+    for (const reservation of reservations) {
+      try {
+        await licenses.releaseDownloadSlot(db, reservation.licenseId);
+      } catch (releaseError) {
+        console.error(
+          `[email] failed to release download slot for license ${reservation.licenseId}:`,
+          releaseError.message
+        );
+      }
+      await licenses.logAttempt(db, {
+        licenseId: reservation.licenseId,
+        userId: order.user_id,
+        bookId: reservation.bookId,
+        purchaseId: order.id,
+        action: 'email_delivery',
+        success: false,
+        reason: 'EMAIL_SEND_FAILED',
+      });
+    }
     return { sent: false, reason: 'send-failed' };
   }
 }
@@ -501,4 +716,10 @@ async function sendAdminPurchaseNotification({ order, user, items }) {
   }
 }
 
-module.exports = { sendPurchaseEmail, sendAdminPurchaseNotification, isConfigured };
+module.exports = {
+  sendPurchaseEmail,
+  sendAdminPurchaseNotification,
+  buildReceiptAttachment,
+  buildBookAttachments,
+  isConfigured,
+};

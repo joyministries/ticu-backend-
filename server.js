@@ -9,8 +9,11 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const payfast = require('./payfast');
 const downloads = require('./downloads');
+const licenses = require('./licenses');
+const { protectPdf } = require('./pdf-protect');
 const { sendPurchaseEmail, sendAdminPurchaseNotification } = require('./email');
 
 const app = express();
@@ -325,6 +328,7 @@ async function requireAuth(req, res, next) {
       return res.status(403).json({ success: false, error: 'Account is deactivated' });
     }
     req.user = user;
+    req.sessionId = decoded.sid || null;
     next();
   } catch (error) {
     return res.status(401).json({ success: false, error: 'Invalid or expired token' });
@@ -336,6 +340,52 @@ function isSelfOrAdmin(req, userId) {
     req.user &&
       (req.user.role === 'admin' || Number(req.user.id) === Number(userId))
   );
+}
+
+function clientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.ip || req.socket?.remoteAddress || '';
+}
+
+function requestUserAgent(req) {
+  return String(req.headers['user-agent'] || '').slice(0, 512);
+}
+
+/**
+ * The storefront sends a stable per-browser X-Device-Id. API clients that do
+ * not send one fall back to a hash of UA + IP so license device slots can still
+ * be bounded.
+ */
+function requestDeviceId(req) {
+  const header = req.headers['x-device-id'];
+  const supplied = Array.isArray(header) ? header[0] : header;
+  const fromQuery = req.query?.device_id || req.body?.device_id;
+  const raw = String(supplied || fromQuery || '').trim();
+  if (raw) return raw.slice(0, 200);
+  return `${requestUserAgent(req)}|${clientIp(req)}`;
+}
+
+function licenseSummary(license) {
+  if (!license) {
+    return {
+      downloads_used: 0,
+      downloads_remaining: 0,
+      max_downloads: 2,
+      limit_reached: false,
+      license_status: 'missing',
+    };
+  }
+  const used = Number(license.download_count) || 0;
+  const max = Number(license.max_downloads) || 2;
+  return {
+    license_id: license.id,
+    license_status: license.status,
+    downloads_used: used,
+    downloads_remaining: Math.max(0, max - used),
+    max_downloads: max,
+    max_devices: Number(license.max_devices) || 3,
+    limit_reached: license.status !== 'active' || used >= max,
+  };
 }
 
 // Fields safe to expose to the signed-in user (never password_hash).
@@ -917,7 +967,13 @@ app.post('/api/auth/register', async (req, res) => {
 
     // Generate JWT token
     const token = jwt.sign(
-      { userId: user.id, email: user.email, username: user.username, role: user.role },
+      {
+        userId: user.id,
+        email: user.email,
+        username: user.username,
+        role: user.role,
+        sid: crypto.randomUUID(),
+      },
       JWT_SECRET,
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -986,7 +1042,13 @@ app.post('/api/auth/login', async (req, res) => {
 
     // Generate JWT token
     const token = jwt.sign(
-      { userId: user.id, email: user.email, username: user.username, role: user.role },
+      {
+        userId: user.id,
+        email: user.email,
+        username: user.username,
+        role: user.role,
+        sid: crypto.randomUUID(),
+      },
       JWT_SECRET,
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -1385,6 +1447,112 @@ app.get('/api/admin/orders', requireAdmin, async (req, res) => {
   }
 });
 
+// List per-purchase ebook licenses (admin).
+app.get('/api/admin/licenses', requireAdmin, async (req, res) => {
+  try {
+    const { user_id, book_id, status, limit = 200, offset = 0 } = req.query;
+    let query = db('ticu_book_licenses as l')
+      .leftJoin('ticu_users as u', 'l.user_id', 'u.id')
+      .leftJoin('ticu_items as i', 'l.book_id', 'i.id')
+      .select(
+        'l.*',
+        'u.email as buyer_email',
+        'u.first_name as buyer_first_name',
+        'u.last_name as buyer_last_name',
+        'i.name as book_title'
+      )
+      .orderBy('l.id', 'desc')
+      .limit(parseInt(limit))
+      .offset(parseInt(offset));
+
+    if (user_id) query = query.where('l.user_id', Number(user_id));
+    if (book_id) query = query.where('l.book_id', Number(book_id));
+    if (status) query = query.where('l.status', String(status));
+
+    const licenses = await query;
+    res.json({ success: true, data: licenses });
+  } catch (error) {
+    console.error('Error listing licenses:', error);
+    res.status(500).json({ success: false, error: 'Failed to list licenses' });
+  }
+});
+
+// Revoke a license (refund / abuse). Also removes library access unless another
+// active license for the same user + book still exists.
+app.post('/api/admin/licenses/:id/revoke', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid license id' });
+    }
+    const license = await db('ticu_book_licenses').where({ id }).first();
+    if (!license) {
+      return res.status(404).json({ success: false, error: 'License not found' });
+    }
+
+    const reason = String(req.body?.reason || 'revoked_by_admin').slice(0, 255);
+    const now = new Date();
+    await db('ticu_book_licenses').where({ id }).update({
+      status: 'revoked',
+      revoked_at: now,
+      revoked_reason: reason,
+      updated_at: now,
+    });
+
+    const other = await db('ticu_book_licenses')
+      .where({ user_id: license.user_id, book_id: license.book_id, status: 'active' })
+      .whereNot('id', id)
+      .first();
+    if (!other) {
+      await db('ticu_user_library')
+        .where({ user_id: license.user_id, book_id: license.book_id })
+        .update({ can_download: false, can_read_online: false });
+    }
+
+    const updated = await db('ticu_book_licenses').where({ id }).first();
+    res.json({ success: true, data: updated });
+  } catch (error) {
+    console.error('Error revoking license:', error);
+    res.status(500).json({ success: false, error: 'Failed to revoke license' });
+  }
+});
+
+// Restore a revoked license if it was revoked in error.
+app.post('/api/admin/licenses/:id/restore', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid license id' });
+    }
+    const license = await db('ticu_book_licenses').where({ id }).first();
+    if (!license) {
+      return res.status(404).json({ success: false, error: 'License not found' });
+    }
+
+    await db('ticu_book_licenses').where({ id }).update({
+      status: 'active',
+      revoked_at: null,
+      revoked_reason: null,
+      updated_at: new Date(),
+    });
+
+    const order = license.purchase_id
+      ? await db(TABLES.ORDERS).where({ id: license.purchase_id }).first()
+      : null;
+    if (!order || order.status === 'completed') {
+      await db('ticu_user_library')
+        .where({ user_id: license.user_id, book_id: license.book_id })
+        .update({ can_download: true, can_read_online: true });
+    }
+
+    const updated = await db('ticu_book_licenses').where({ id }).first();
+    res.json({ success: true, data: updated });
+  } catch (error) {
+    console.error('Error restoring license:', error);
+    res.status(500).json({ success: false, error: 'Failed to restore license' });
+  }
+});
+
 // Detailed sales report (admin only). Only paid/completed orders count. Revenue
 // is USD-normalised; dates are grouped in Africa/Johannesburg.
 app.get('/api/admin/sales', requireAdmin, async (req, res) => {
@@ -1757,7 +1925,7 @@ async function sendOrderEmailIfNeeded(order) {
 
     const buyerResult = order.email_sent_at
       ? { sent: false, reason: 'already-sent' }
-      : await sendPurchaseEmail({ order, user, items, booksById });
+      : await sendPurchaseEmail({ db, order, user, items, booksById });
     if (buyerResult.sent) {
       await db(TABLES.ORDERS).where('id', order.id).update({ email_sent_at: new Date() });
     }
@@ -2019,6 +2187,15 @@ app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
             order_id: order.id
           });
       }
+      await licenses.ensureLicensesForOrder(db, {
+        orderId: order.id,
+        userId: order.user_id,
+        items
+      });
+    }
+
+    if (status === 'refunded') {
+      await licenses.revokeLicensesForOrder(db, order.id, 'refunded');
     }
 
     const updatedOrder = await db('ticu_orders').where('id', id).first();
@@ -2112,6 +2289,32 @@ app.post('/api/orders/:id/resend-email', requireAuth, async (req, res) => {
 
 // ============ USER LIBRARY ENDPOINTS ============
 
+async function getLibraryEntry(userId, bookId) {
+  return db(TABLES.USER_LIBRARY)
+    .where({ user_id: Number(userId), book_id: Number(bookId) })
+    .first();
+}
+
+async function ensureLicenseForEntry(entry) {
+  if (!entry) return null;
+  let license = await licenses.getLicenseForUserBook(db, entry.user_id, entry.book_id);
+  if (!license && (entry.can_download || entry.can_read_online)) {
+    license = await licenses.ensureLicense(db, {
+      userId: entry.user_id,
+      bookId: entry.book_id,
+      purchaseId: entry.order_id,
+    });
+  }
+  return license;
+}
+
+async function entryIsPaid(entry) {
+  if (!entry) return false;
+  if (!entry.order_id) return Boolean(entry.can_download || entry.can_read_online);
+  const order = await db(TABLES.ORDERS).where('id', entry.order_id).first();
+  return Boolean(order && order.status === 'completed');
+}
+
 // Get user's library (purchased books)
 app.get('/api/users/:userId/library', requireAuth, async (req, res) => {
   try {
@@ -2131,33 +2334,39 @@ app.get('/api/users/:userId/library', requireAuth, async (req, res) => {
       .orderBy('ticu_user_library.purchased_at', 'desc')
       .limit(parseInt(limit))
       .offset(parseInt(offset));
-    
-    res.json({ success: true, data: library });
+
+    const enriched = [];
+    for (const row of library) {
+      const license = await ensureLicenseForEntry(row);
+      enriched.push({ ...row, ...licenseSummary(license) });
+    }
+
+    res.json({ success: true, data: enriched });
   } catch (error) {
     console.error('Error fetching user library:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch library' });
   }
 });
 
-// Check if user owns a book
+// Check if user owns a book, plus remaining download allowance.
 app.get('/api/users/:userId/library/check/:bookId', requireAuth, async (req, res) => {
   try {
     const { userId, bookId } = req.params;
     if (!isSelfOrAdmin(req, userId)) {
       return res.status(403).json({ success: false, error: 'You do not have access to this library' });
     }
-    const entry = await db('ticu_user_library')
-      .where('user_id', userId)
-      .where('book_id', bookId)
-      .first();
-    
-    res.json({ 
-      success: true, 
-      data: { 
+    const entry = await getLibraryEntry(userId, bookId);
+    const license = await ensureLicenseForEntry(entry);
+    const summary = licenseSummary(license);
+
+    res.json({
+      success: true,
+      data: {
         owned: !!entry,
-        can_download: entry?.can_download ?? false,
-        can_read_online: entry?.can_read_online ?? false
-      } 
+        can_download: Boolean(entry?.can_download),
+        can_read_online: Boolean(entry?.can_read_online),
+        ...summary,
+      },
     });
   } catch (error) {
     console.error('Error checking library:', error);
@@ -2165,73 +2374,180 @@ app.get('/api/users/:userId/library/check/:bookId', requireAuth, async (req, res
   }
 });
 
-// Get book download/read URL (after purchase verification)
+// Get a short-lived signed download/read URL after purchase verification.
 app.get('/api/users/:userId/library/:bookId/access', requireAuth, async (req, res) => {
+  const ip = clientIp(req);
+  const userAgent = requestUserAgent(req);
+  const deviceHash = licenses.hashDeviceId(requestDeviceId(req));
+
   try {
     const { userId, bookId } = req.params;
-    const { type } = req.query; // 'download' or 'read'
+    const bookIdNum = Number(bookId);
+    const type = String(req.query.type || '');
+    const action = type === 'read' ? 'read' : 'download';
+
     if (!isSelfOrAdmin(req, userId)) {
       return res.status(403).json({ success: false, error: 'You do not have access to this library' });
     }
-    const entry = await db('ticu_user_library')
-      .where('ticu_user_library.user_id', userId)
-      .where('ticu_user_library.book_id', bookId)
-      .select(
-        'ticu_user_library.can_download',
-        'ticu_user_library.can_read_online'
-      )
-      .first();
-    
+    if (!Number.isFinite(bookIdNum)) {
+      return res.status(400).json({ success: false, error: 'Invalid book id' });
+    }
+    if (type !== 'download' && type !== 'read') {
+      return res.status(400).json({ success: false, error: "type must be 'download' or 'read'" });
+    }
+
+    const uid = Number(userId);
+    const entry = await getLibraryEntry(uid, bookIdNum);
     if (!entry) {
       return res.status(403).json({ success: false, error: 'Book not in your library' });
     }
-    
-    if (type === 'download') {
+
+    if (!(await entryIsPaid(entry))) {
+      await licenses.logAttempt(db, {
+        userId: uid,
+        bookId: bookIdNum,
+        purchaseId: entry.order_id,
+        action,
+        success: false,
+        reason: 'ORDER_NOT_PAID',
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({ success: false, error: 'This purchase has not been paid.' });
+    }
+
+    const license = await ensureLicenseForEntry(entry);
+    if (!license) {
+      return res.status(403).json({ success: false, error: 'A license for this purchase could not be found.' });
+    }
+    const summary = licenseSummary(license);
+
+    if (license.status !== 'active') {
+      await licenses.logAttempt(db, {
+        licenseId: license.id,
+        userId: uid,
+        bookId: bookIdNum,
+        purchaseId: license.purchase_id ?? entry.order_id,
+        action,
+        success: false,
+        reason: 'LICENSE_REVOKED',
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({
+        success: false,
+        code: 'LICENSE_REVOKED',
+        error: 'This purchase license has been revoked.',
+        data: summary,
+      });
+    }
+
+    if (action === 'download') {
       if (!entry.can_download) {
         return res.status(403).json({ success: false, error: 'Download not allowed for this book' });
       }
-      const token = downloads.signDownloadToken(userId, bookId);
-      return res.json({ 
-        success: true, 
-        data: { 
-          pdf_url: downloads.tokenUrl('download/pdf', bookId, token),
-          read_url: downloads.tokenUrl('read', bookId, token),
-          expires_in: Math.floor(downloads.DEFAULT_TTL_MS / 1000)
-        } 
-      });
-    }
-    
-    if (type === 'read') {
-      if (!entry.can_read_online) {
-        return res.status(403).json({ success: false, error: 'Online reading not allowed for this book' });
+      if (summary.limit_reached) {
+        await licenses.logAttempt(db, {
+          licenseId: license.id,
+          userId: uid,
+          bookId: bookIdNum,
+          purchaseId: license.purchase_id ?? entry.order_id,
+          action,
+          success: false,
+          reason: 'DOWNLOAD_LIMIT_REACHED',
+          ip,
+          userAgent,
+        });
+        return res.status(403).json({
+          success: false,
+          code: 'DOWNLOAD_LIMIT_REACHED',
+          error: 'Download limit reached. You can continue reading online.',
+          data: summary,
+        });
       }
-      const token = downloads.signDownloadToken(userId, bookId);
-      return res.json({ 
-        success: true, 
-        data: { 
-          read_url: downloads.tokenUrl('read', bookId, token),
-          pdf_url: downloads.tokenUrl('download/pdf', bookId, token),
-          expires_in: Math.floor(downloads.DEFAULT_TTL_MS / 1000)
-        } 
-      });
+    } else if (!entry.can_read_online) {
+      return res.status(403).json({ success: false, error: 'Online reading not allowed for this book' });
     }
-    
-    res.json({ success: true, data: entry });
+
+    const deviceResult = await licenses.registerDevice(db, {
+      licenseId: license.id,
+      deviceHash,
+      ip,
+      userAgent,
+    });
+    if (!deviceResult.allowed) {
+      const code = deviceResult.reason || 'DEVICE_LIMIT_REACHED';
+      const error =
+        code === 'LICENSE_REVOKED'
+          ? 'This purchase license has been revoked.'
+          : code === 'DEVICE_LIMIT_REACHED'
+            ? 'Device limit reached for this purchase. Contact support to add another device.'
+            : 'Could not authorize this device.';
+      await licenses.logAttempt(db, {
+        licenseId: license.id,
+        userId: uid,
+        bookId: bookIdNum,
+        purchaseId: license.purchase_id ?? entry.order_id,
+        action,
+        success: false,
+        reason: code,
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({ success: false, code, error });
+    }
+
+    const minted = downloads.signAccessToken({
+      userId: uid,
+      bookId: bookIdNum,
+      orderId: license.purchase_id ?? entry.order_id,
+      licenseId: license.id,
+      purpose: action,
+      sessionId: req.sessionId || null,
+      ttlMs: downloads.DEFAULT_TTL_MS,
+    });
+
+    await licenses.createTokenRecord(db, {
+      jti: minted.jti,
+      licenseId: license.id,
+      userId: uid,
+      bookId: bookIdNum,
+      purchaseId: license.purchase_id ?? entry.order_id,
+      purpose: action,
+      sessionId: req.sessionId || null,
+      deviceHash,
+      expiresAt: minted.expiresAt,
+    });
+
+    const data = {
+      ...summary,
+      expires_in: Math.floor(downloads.DEFAULT_TTL_MS / 1000),
+    };
+    if (action === 'download') {
+      data.pdf_url = downloads.tokenUrl('download/pdf', bookIdNum, minted.token);
+    } else {
+      data.read_url = downloads.tokenUrl('read', bookIdNum, minted.token);
+    }
+
+    return res.json({ success: true, data });
   } catch (error) {
     console.error('Error getting book access:', error);
-    res.status(500).json({ success: false, error: 'Failed to get book access' });
+    return res.status(500).json({ success: false, error: 'Failed to get book access' });
   }
 });
 
 // ============ GATED EBOOK FILE DELIVERY ============
 
 /**
- * Stream a private PDF after verifying the signed token and the library row.
- * The token is the credential, so this route works in a plain browser/email
- * link without an Authorization header. `disposition` decides attachment vs
- * inline reading.
+ * Deliver a watermarked, AES-256 encrypted PDF after verifying the signed
+ * token, the paid library row and the per-purchase license. Download tokens
+ * are single-use; the slot is reserved atomically inside the transaction.
  */
 async function serveBookFile(req, res, disposition) {
+  const action = disposition === 'inline' ? 'read' : 'download';
+  const ip = clientIp(req);
+  const userAgent = requestUserAgent(req);
+
   try {
     const bookId = Number(req.params.id);
     if (!Number.isFinite(bookId)) {
@@ -2239,54 +2555,180 @@ async function serveBookFile(req, res, disposition) {
     }
 
     const payload = downloads.verifyDownloadToken(req.query.token, bookId);
-    if (!payload) {
-      return res.status(403).json({ success: false, error: 'This download link is invalid or has expired.' });
+    if (!payload || payload.p !== action) {
+      await licenses.logAttempt(db, {
+        userId: payload?.u,
+        bookId,
+        purchaseId: payload?.o,
+        jti: payload?.j,
+        action,
+        success: false,
+        reason: payload ? 'WRONG_PURPOSE' : 'TOKEN_INVALID',
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({
+        success: false,
+        error: 'This download link is invalid or has expired.',
+      });
     }
 
-    const entry = await db(TABLES.USER_LIBRARY)
-      .where({ user_id: payload.u, book_id: bookId })
-      .first();
+    const entry = await getLibraryEntry(payload.u, bookId);
     const requiredFlag = disposition === 'inline' ? 'can_read_online' : 'can_download';
     if (!entry || !entry[requiredFlag]) {
-      return res.status(403).json({ success: false, error: 'This book has not been paid for.' });
+      await licenses.logAttempt(db, {
+        licenseId: payload.l,
+        userId: payload.u,
+        bookId,
+        purchaseId: payload.o,
+        jti: payload.j,
+        action,
+        success: false,
+        reason: 'NOT_ENTITLED',
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({
+        success: false,
+        error: 'This book has not been paid for.',
+      });
+    }
+
+    if (!(await entryIsPaid(entry))) {
+      await licenses.logAttempt(db, {
+        licenseId: payload.l,
+        userId: payload.u,
+        bookId,
+        purchaseId: entry.order_id,
+        jti: payload.j,
+        action,
+        success: false,
+        reason: 'ORDER_NOT_PAID',
+        ip,
+        userAgent,
+      });
+      return res.status(403).json({ success: false, error: 'This purchase has not been paid.' });
     }
 
     const book = await db(TABLES.ITEMS).where('id', bookId).first();
     if (!book) {
       return res.status(404).json({ success: false, error: 'Book not found' });
     }
-
     const file = downloads.privatePdfPath(book);
     if (!file) {
       return res.status(404).json({ success: false, error: 'The ebook file is not available.' });
     }
+    const user = await db(TABLES.USERS).where('id', payload.u).first();
+    if (!user) {
+      return res.status(403).json({ success: false, error: 'This download link is invalid.' });
+    }
 
-    const stat = fs.statSync(file);
+    let reserved;
+    try {
+      reserved = await licenses.reserveAccess(db, payload, action);
+    } catch (error) {
+      await licenses.logAttempt(db, {
+        licenseId: payload.l || null,
+        userId: payload.u,
+        bookId,
+        purchaseId: payload.o,
+        jti: payload.j,
+        action,
+        success: false,
+        reason: error.code || 'ACCESS_DENIED',
+        ip,
+        userAgent,
+      });
+      if (error.status && error.status < 500) {
+        return res.status(error.status).json({
+          success: false,
+          code: error.code,
+          error: error.message,
+        });
+      }
+      throw error;
+    }
+
+    const license = reserved.license;
+    const purchaseId = license.purchase_id ?? entry.order_id;
+    const maxDownloads = Number(license.max_downloads) || 2;
+    const downloadNumber = reserved.downloadNumber;
+
+    let protectedBytes;
+    try {
+      const raw = await fs.promises.readFile(file);
+      const buyerName =
+        [user.first_name, user.last_name].filter(Boolean).join(' ') ||
+        user.username ||
+        user.email ||
+        'TICU customer';
+      protectedBytes = await protectPdf(raw, {
+        buyerName,
+        buyerEmail: user.email,
+        purchaseId,
+        bookTitle: book.name,
+        downloadNumber,
+        maxDownloads,
+        licenseId: license.id,
+        downloadedAt: new Date(),
+      });
+    } catch (error) {
+      console.error('PDF protection failed:', error.message);
+      if (action === 'download') {
+        await licenses.releaseDownloadReservation(db, {
+          jti: payload.j,
+          licenseId: license.id,
+        });
+      }
+      await licenses.logAttempt(db, {
+        licenseId: license.id,
+        userId: payload.u,
+        bookId,
+        purchaseId,
+        jti: payload.j,
+        action,
+        success: false,
+        reason: 'PDF_PROTECTION_FAILED',
+        ip,
+        userAgent,
+      });
+      return res.status(500).json({
+        success: false,
+        error: 'Could not prepare the ebook file. Please try again.',
+      });
+    }
+
     const filename = path.basename(file);
     const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '');
 
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Length', stat.size);
+    res.setHeader('Content-Length', protectedBytes.length);
     res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader(
       'Content-Disposition',
       `${disposition}; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(filename)}`
     );
+    res.end(protectedBytes);
 
-    const stream = fs.createReadStream(file);
-    stream.on('error', (error) => {
-      console.error('Ebook stream error:', error.message);
-      if (!res.headersSent) {
-        res.status(500).json({ success: false, error: 'Could not read the ebook file' });
-      } else {
-        res.destroy(error);
-      }
+    await licenses.logAttempt(db, {
+      licenseId: license.id,
+      userId: payload.u,
+      bookId,
+      purchaseId,
+      jti: payload.j,
+      action,
+      success: true,
+      reason: action === 'download' ? 'download_served' : 'read_served',
+      ip,
+      userAgent,
     });
-    stream.pipe(res);
   } catch (error) {
     console.error('Error serving ebook:', error);
     if (!res.headersSent) {
       res.status(500).json({ success: false, error: 'Failed to deliver the ebook' });
+    } else {
+      res.destroy(error);
     }
   }
 }
@@ -2508,7 +2950,7 @@ app.post('/api/external/payment/webhook', async (req, res) => {
 
     await db('ticu_orders').where('id', order_id).update(updateData);
 
-    // If payment completed, enable library access
+    // If payment completed, enable library access and create the per-purchase licenses.
     if (status === 'completed') {
       const items = parseItems(order.items);
       for (const item of items) {
@@ -2520,6 +2962,15 @@ app.post('/api/external/payment/webhook', async (req, res) => {
             can_read_online: true
           });
       }
+      await licenses.ensureLicensesForOrder(db, {
+        orderId: order.id,
+        userId: order.user_id,
+        items
+      });
+    }
+
+    if (status === 'refunded') {
+      await licenses.revokeLicensesForOrder(db, order.id, 'refunded');
     }
 
     res.json({ success: true, data: { order_id: parseInt(order_id), status } });
@@ -2696,6 +3147,12 @@ app.post('/api/payments/payfast/notify', async (req, res) => {
             order_id: order.id
           });
       }
+
+      await licenses.ensureLicensesForOrder(db, {
+        orderId: order.id,
+        userId: order.user_id,
+        items
+      });
 
       // Best-effort delivery email. The transport is still a stub, so this
       // logs and returns without failing the ITN.
