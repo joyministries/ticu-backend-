@@ -136,6 +136,58 @@ function verifySignature(params, signature, passPhrase = passphrase()) {
   return crypto.timingSafeEqual(a, b);
 }
 
+/**
+ * Parse an incoming ITN body into ordered [key, value] pairs.
+ *
+ * Incoming ITNs are signed differently from outgoing checkout forms: PayFast
+ * signs every field in the order received, including empty optional fields
+ * (e.g. `custom_str1=`), and stops at the `signature` field. Outgoing forms
+ * trim/drop empty values, so `generateSignature` must not be reused for ITNs.
+ */
+function parseItnFields(rawBody) {
+  if (typeof rawBody !== 'string') return null;
+  const body = rawBody.replace(/^\?/, '');
+  if (!body) return [];
+  const pairs = [];
+  for (const part of body.split('&')) {
+    if (!part) continue;
+    const eq = part.indexOf('=');
+    const rawKey = eq === -1 ? part : part.slice(0, eq);
+    const rawValue = eq === -1 ? '' : part.slice(eq + 1);
+    let key;
+    let value;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      value = decodeURIComponent(rawValue.replace(/\+/g, ' '));
+    } catch {
+      return null;
+    }
+    if (key === 'signature') break;
+    pairs.push([key, value]);
+  }
+  return pairs;
+}
+
+/** Build the exact parameter string PayFast signed for an incoming ITN. */
+function itnParamString(rawBody) {
+  const pairs = parseItnFields(rawBody);
+  if (!pairs) return null;
+  return pairs.map(([key, value]) => `${key}=${phpUrlencode(value)}`).join('&');
+}
+
+function verifyItnSignature(rawBody, signature, passPhrase = passphrase()) {
+  if (!signature) return false;
+  const paramString = itnParamString(rawBody);
+  if (paramString == null) return false;
+  let query = paramString;
+  if (passPhrase) query += `&passphrase=${phpUrlencode(passPhrase.trim())}`;
+  const expected = crypto.createHash('md5').update(query).digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(String(signature).toLowerCase(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 function backendUrl() {
   return (process.env.BACKEND_URL || 'http://localhost:3002').replace(/\/+$/, '');
 }
@@ -231,7 +283,10 @@ function orderAmountZar(order, items) {
  */
 async function validateItnWithPayfast(payload) {
   const url = validateUrl();
-  const body = new URLSearchParams(payload).toString();
+  const body =
+    typeof payload === 'string'
+      ? payload
+      : new URLSearchParams(payload || {}).toString();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -243,13 +298,18 @@ async function validateItnWithPayfast(payload) {
     });
     const text = (await response.text()).trim();
     if (!response.ok) {
+      // Transient upstream failures should make PayFast retry the ITN (500),
+      // not permanently reject a real payment with a 200.
+      if (response.status >= 500 || response.status === 429) {
+        throw new Error(`PayFast ITN validation HTTP ${response.status}`);
+      }
       console.warn(`PayFast ITN validation returned HTTP ${response.status}`);
       return false;
     }
     return text.toUpperCase().startsWith('VALID');
   } catch (error) {
     console.warn('PayFast ITN validation request failed:', error.message);
-    return false;
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -265,6 +325,8 @@ module.exports = {
   phpUrlencode,
   generateSignature,
   verifySignature,
+  itnParamString,
+  verifyItnSignature,
   buildFormData,
   toZar,
   orderAmountZar,

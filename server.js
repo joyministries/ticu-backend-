@@ -246,7 +246,18 @@ app.use(cors({
   credentials: true
 }));
 app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(
+  express.urlencoded({
+    extended: true,
+    verify: (req, _res, buf) => {
+      // PayFast signs the raw ITN field order/encoding (including empty
+      // fields), so keep the original body for signature verification.
+      if (String(req.originalUrl || '').startsWith('/api/payments/payfast/notify')) {
+        req.rawBody = buf.toString('utf8');
+      }
+    },
+  })
+);
 
 // ---- File uploads (covers / ebook files) ----
 // Locally, files persist in ./uploads (gitignored). On Vercel the deployment
@@ -325,6 +336,26 @@ function isSelfOrAdmin(req, userId) {
     req.user &&
       (req.user.role === 'admin' || Number(req.user.id) === Number(userId))
   );
+}
+
+// Fields safe to expose to the signed-in user (never password_hash).
+function publicUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    first_name: user.first_name || '',
+    last_name: user.last_name || '',
+    phone: user.phone || '',
+    country: user.country || '',
+    role: user.role || 'user',
+    is_active:
+      user.is_active === undefined || user.is_active === null
+        ? true
+        : Boolean(Number(user.is_active)),
+    created_at: user.created_at,
+    updated_at: user.updated_at,
+  };
 }
 
 // Health check endpoint
@@ -762,8 +793,8 @@ app.delete('/api/items/:id', async (req, res) => {
 
 // ============ USERS ENDPOINTS ============
 
-// Get all users
-app.get('/api/users', async (req, res) => {
+// Get all users (admin only — contains account emails)
+app.get('/api/users', requireAdmin, async (req, res) => {
   try {
     const { is_active, limit = 50, offset = 0 } = req.query;
     
@@ -783,10 +814,13 @@ app.get('/api/users', async (req, res) => {
   }
 });
 
-// Get single user
-app.get('/api/users/:id', async (req, res) => {
+// Get single user (self or admin)
+app.get('/api/users/:id', requireAuth, async (req, res) => {
   try {
     const { id } = req.params;
+    if (!isSelfOrAdmin(req, id)) {
+      return res.status(403).json({ success: false, error: 'You do not have access to this user' });
+    }
     
     const user = await db(TABLES.USERS)
       .where('id', id)
@@ -843,8 +877,8 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Username, email, and password are required' });
     }
 
-    if (password.length < 6) {
-      return res.status(400).json({ success: false, error: 'Password must be at least 6 characters' });
+    if (password.length < 8) {
+      return res.status(400).json({ success: false, error: 'Password must be at least 8 characters' });
     }
 
     // Check if user exists
@@ -875,7 +909,10 @@ app.post('/api/auth/register', async (req, res) => {
     const userId = Array.isArray(insertResult) ? insertResult[0] : insertResult;
     const user = await db(TABLES.USERS)
       .where('id', userId)
-      .select('id', 'username', 'email', 'first_name', 'last_name', 'role', 'is_active', 'created_at')
+      .select(
+        'id', 'username', 'email', 'first_name', 'last_name',
+        'phone', 'country', 'role', 'is_active', 'created_at', 'updated_at'
+      )
       .first();
 
     // Generate JWT token
@@ -885,18 +922,11 @@ app.post('/api/auth/register', async (req, res) => {
       { expiresIn: JWT_EXPIRES_IN }
     );
 
-    res.status(201).json({ 
-      success: true, 
-      data: { 
-        user: {
-          id: user.id,
-          username: user.username,
-          email: user.email,
-          first_name: user.first_name,
-          last_name: user.last_name,
-          role: user.role || 'user'
-        },
-        token 
+    res.status(201).json({
+      success: true,
+      data: {
+        user: publicUser(user),
+        token
       }
     });
   } catch (error) {
@@ -961,18 +991,11 @@ app.post('/api/auth/login', async (req, res) => {
       { expiresIn: JWT_EXPIRES_IN }
     );
 
-    res.json({ 
-      success: true, 
-      data: { 
-        user: {
-          id: user.id,
-          username: user.username,
-          email: user.email,
-          first_name: user.first_name,
-          last_name: user.last_name,
-          role: user.role || 'user'
-        },
-        token 
+    res.json({
+      success: true,
+      data: {
+        user: publicUser(user),
+        token
       }
     });
   } catch (error) {
@@ -994,20 +1017,174 @@ app.get('/api/auth/me', async (req, res) => {
 
     const user = await db(TABLES.USERS)
       .where('id', decoded.userId)
-      .select('id', 'username', 'email', 'first_name', 'last_name', 'role', 'is_active', 'created_at')
+      .select(
+        'id', 'username', 'email', 'first_name', 'last_name',
+        'phone', 'country', 'role', 'is_active', 'created_at', 'updated_at'
+      )
       .first();
 
     if (!user) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    res.json({ success: true, data: user });
+    res.json({ success: true, data: publicUser(user) });
   } catch (error) {
     if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') {
       return res.status(401).json({ success: false, error: 'Invalid or expired token' });
     }
     console.error('Error getting user profile:', error);
     res.status(500).json({ success: false, error: 'Failed to get profile' });
+  }
+});
+
+// Update the signed-in user's profile. Role and activation remain admin-only.
+app.patch('/api/auth/profile', requireAuth, async (req, res) => {
+  try {
+    const current = req.user;
+    const body = req.body || {};
+
+    const first_name =
+      body.first_name !== undefined ? String(body.first_name).trim() : (current.first_name || '');
+    const last_name =
+      body.last_name !== undefined ? String(body.last_name).trim() : (current.last_name || '');
+    const username =
+      body.username !== undefined ? String(body.username).trim() : current.username;
+    const email =
+      body.email !== undefined ? String(body.email).trim() : current.email;
+    const phone =
+      body.phone !== undefined ? String(body.phone).trim() : (current.phone || '');
+    const country =
+      body.country !== undefined ? String(body.country).trim() : (current.country || '');
+
+    if (!username) {
+      return res.status(400).json({ success: false, error: 'Username is required.' });
+    }
+    if (username.length < 3 || username.length > 50 || !/^[a-zA-Z0-9._-]+$/.test(username)) {
+      return res.status(400).json({
+        success: false,
+        error: 'Username must be 3–50 characters and can use letters, numbers, dots, dashes and underscores.'
+      });
+    }
+    if (!email || email.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, error: 'Enter a valid email address.' });
+    }
+    if (first_name.length > 50 || last_name.length > 50) {
+      return res.status(400).json({ success: false, error: 'First and last name must be 50 characters or fewer.' });
+    }
+    if (phone && (phone.length > 30 || !/^[0-9+()\-.\s]+$/.test(phone))) {
+      return res.status(400).json({ success: false, error: 'Enter a valid phone number.' });
+    }
+    if (country.length > 80) {
+      return res.status(400).json({ success: false, error: 'Country must be 80 characters or fewer.' });
+    }
+
+    const emailChanged = email.toLowerCase() !== String(current.email || '').toLowerCase();
+    const usernameChanged = username.toLowerCase() !== String(current.username || '').toLowerCase();
+
+    if (usernameChanged || emailChanged) {
+      const conflict = await db(TABLES.USERS)
+        .where((builder) => {
+          builder.where('username', username).orWhere('email', email);
+        })
+        .whereNot('id', current.id)
+        .first();
+      if (conflict) {
+        if (String(conflict.username || '').toLowerCase() === username.toLowerCase()) {
+          return res.status(409).json({ success: false, error: 'That username is already taken.' });
+        }
+        return res.status(409).json({
+          success: false,
+          error: 'That email address is already registered to another account.'
+        });
+      }
+    }
+
+    // Changing the sign-in email is sensitive, so require the current password.
+    if (emailChanged) {
+      const currentPassword = String(body.current_password || '');
+      if (!currentPassword) {
+        return res.status(400).json({
+          success: false,
+          code: 'PASSWORD_REQUIRED',
+          error: 'Enter your current password to change your email address.'
+        });
+      }
+      const matches = await bcrypt.compare(currentPassword, current.password_hash);
+      if (!matches) {
+        return res.status(400).json({
+          success: false,
+          code: 'INVALID_PASSWORD',
+          error: 'Your current password is incorrect.'
+        });
+      }
+    }
+
+    await db(TABLES.USERS)
+      .where('id', current.id)
+      .update({
+        first_name,
+        last_name,
+        username,
+        email,
+        phone: phone || null,
+        country: country || null,
+        updated_at: new Date()
+      });
+
+    const updated = await db(TABLES.USERS).where('id', current.id).first();
+    res.json({ success: true, data: publicUser(updated) });
+  } catch (error) {
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ success: false, error: 'That username or email is already in use.' });
+    }
+    console.error('Error updating profile:', error);
+    res.status(500).json({ success: false, error: 'Failed to update your profile.' });
+  }
+});
+
+// Change the signed-in user's password.
+app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const currentPassword = String(body.current_password || '');
+    const newPassword = String(body.new_password || '');
+    const confirmPassword =
+      body.confirm_password !== undefined ? String(body.confirm_password) : newPassword;
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, error: 'Enter your current and new password.' });
+    }
+    if (newPassword.length < 8) {
+      return res.status(400).json({ success: false, error: 'New password must be at least 8 characters.' });
+    }
+    if (newPassword.length > 128) {
+      return res.status(400).json({ success: false, error: 'New password is too long.' });
+    }
+    if (newPassword !== confirmPassword) {
+      return res.status(400).json({ success: false, error: 'The new passwords do not match.' });
+    }
+    if (currentPassword === newPassword) {
+      return res.status(400).json({ success: false, error: 'Choose a password different from your current one.' });
+    }
+
+    const matches = await bcrypt.compare(currentPassword, req.user.password_hash);
+    if (!matches) {
+      return res.status(400).json({
+        success: false,
+        code: 'INVALID_PASSWORD',
+        error: 'Your current password is incorrect.'
+      });
+    }
+
+    const password_hash = await bcrypt.hash(newPassword, 10);
+    await db(TABLES.USERS)
+      .where('id', req.user.id)
+      .update({ password_hash, updated_at: new Date() });
+
+    res.json({ success: true, data: { changed: true } });
+  } catch (error) {
+    console.error('Error changing password:', error);
+    res.status(500).json({ success: false, error: 'Failed to change your password.' });
   }
 });
 
@@ -1173,6 +1350,38 @@ app.get('/api/books', requireAdmin, async (req, res) => {
   } catch (error) {
     console.error('Error listing books:', error);
     res.status(500).json({ success: false, error: 'Failed to list books' });
+  }
+});
+
+// List every order (admin). The buyer-facing /api/orders endpoint scopes to
+// the signed-in user, so the dashboard needs this view to count all orders.
+app.get('/api/admin/orders', requireAdmin, async (req, res) => {
+  try {
+    const { status, limit = 200, offset = 0 } = req.query;
+    let query = db(TABLES.ORDERS)
+      .leftJoin(TABLES.USERS, `${TABLES.ORDERS}.user_id`, `${TABLES.USERS}.id`)
+      .select(
+        `${TABLES.ORDERS}.*`,
+        `${TABLES.USERS}.email as customer_email`,
+        `${TABLES.USERS}.first_name as customer_first_name`,
+        `${TABLES.USERS}.last_name as customer_last_name`,
+        `${TABLES.USERS}.username as customer_username`
+      )
+      .orderBy(`${TABLES.ORDERS}.created_at`, 'desc')
+      .limit(parseInt(limit))
+      .offset(parseInt(offset));
+
+    if (status) query = query.where(`${TABLES.ORDERS}.status`, status);
+
+    const orders = await query;
+    for (const order of orders) {
+      order.items = parseItems(order.items);
+    }
+
+    res.json({ success: true, data: orders });
+  } catch (error) {
+    console.error('Error listing all orders:', error);
+    res.status(500).json({ success: false, error: 'Failed to list orders' });
   }
 });
 
@@ -2399,20 +2608,28 @@ app.post('/api/payments/payfast/notify', async (req, res) => {
     const receivedSignature = pfData.signature;
     delete pfData.signature;
 
+    // Prefer the raw request body: ITN signatures cover every received field
+    // (including empty optional fields) in order. Fall back to re-encoding the
+    // parsed body only if the raw buffer was unavailable.
+    const rawBody = req.rawBody || new URLSearchParams(pfData).toString();
+    const paramString = payfast.itnParamString(rawBody);
+
     console.log('PayFast ITN received:', {
       m_payment_id: pfData.m_payment_id,
       payment_status: pfData.payment_status,
-      amount_gross: pfData.amount_gross
+      amount_gross: pfData.amount_gross,
+      raw_fields: (paramString || '').split('&').filter(Boolean).length
     });
 
     // 1. Signature check — cheap, catches forgery before any DB work.
-    if (!payfast.verifySignature(pfData, receivedSignature)) {
+    if (!payfast.verifyItnSignature(rawBody, receivedSignature)) {
       console.warn('PayFast ITN rejected: signature mismatch');
       return res.status(200).json({ status: 'rejected' });
     }
 
-    // 2. Authoritative server-side validation with PayFast.
-    const valid = await payfast.validateItnWithPayfast(pfData);
+    // 2. Authoritative server-side validation with PayFast using the exact
+    // signed parameter string (excluding signature).
+    const valid = await payfast.validateItnWithPayfast(paramString);
     if (!valid) {
       console.warn('PayFast ITN rejected: server validation failed');
       return res.status(200).json({ status: 'rejected' });
@@ -2451,7 +2668,10 @@ app.post('/api/payments/payfast/notify', async (req, res) => {
       payment_reference: pfData.pf_payment_id || order.payment_reference,
       updated_at: new Date()
     };
-    if (newStatus === 'completed') updateData.completed_at = new Date();
+    // Never overwrite the original completion timestamp if PayFast retries.
+    if (newStatus === 'completed' && !order.completed_at) {
+      updateData.completed_at = new Date();
+    }
 
     await db('ticu_orders').where('id', orderId).update(updateData);
 
