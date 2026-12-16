@@ -40,11 +40,18 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+const STOREFRONT_ORIGIN = 'https://www.ticuonlinestore.com';
+
 function frontendBase() {
   const configured = (process.env.FRONTEND_URL || '').replace(/\/+$/, '');
-  return !configured || configured === 'https://ticu.vercel.app'
-    ? 'https://ticu-frontend.vercel.app'
-    : configured;
+  if (
+    !configured ||
+    configured === 'https://ticu-frontend.vercel.app' ||
+    configured === 'https://ticu.vercel.app'
+  ) {
+    return STOREFRONT_ORIGIN;
+  }
+  return configured;
 }
 
 function purchasesUrl() {

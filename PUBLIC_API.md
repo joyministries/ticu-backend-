@@ -56,8 +56,8 @@ curl "https://ticu-backend.vercel.app/api/public/books?currency=USD&limit=20"
       },
       "is_new": true,
       "new_until": "2027-01-14T07:25:34.000Z",
-      "cover_url": "https://ticu-frontend.vercel.app/covers/The_Baptism_in_the_Holy_Spirit.webp",
-      "cover_path": "https://ticu-frontend.vercel.app/covers/The_Baptism_in_the_Holy_Spirit.webp",
+      "cover_url": "https://www.ticuonlinestore.com/covers/The_Baptism_in_the_Holy_Spirit.webp",
+      "cover_path": "https://www.ticuonlinestore.com/covers/The_Baptism_in_the_Holy_Spirit.webp",
       "format": "PDF",
       "categories": [{ "id": 1, "name": "Theology" }],
       "isbn": null,
@@ -77,7 +77,7 @@ curl "https://ticu-backend.vercel.app/api/public/books?currency=USD&limit=20"
 Use `cover_url` (or the identical `cover_path`) as the book image URL. It is already an absolute, URL-encoded URL that the other app can render directly:
 
 ```html
-<img src="https://ticu-frontend.vercel.app/covers/The_Baptism_in_the_Holy_Spirit.webp" alt="The Baptism in the Holy Spirit" />
+<img src="https://www.ticuonlinestore.com/covers/The_Baptism_in_the_Holy_Spirit.webp" alt="The Baptism in the Holy Spirit" />
 ```
 
 ## Single book

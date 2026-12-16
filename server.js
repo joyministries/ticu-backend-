@@ -65,7 +65,16 @@ function parseItems(value) {
 // locally uploaded files (dev only) are served by this API.
 // Public origin that serves the storefront's static assets (public/covers).
 // Kept separate from FRONTEND_URL so a bad/missing app URL can't break images.
-const ASSET_BASE_URL = (process.env.ASSET_BASE_URL || 'https://ticu-frontend.vercel.app').replace(/\/+$/, '');
+// The old ticu-frontend.vercel.app deployment now returns 404; map it to the
+// live custom domain even if Vercel still has the legacy value configured.
+const STOREFRONT_ORIGIN = 'https://www.ticuonlinestore.com';
+const configuredAssetBase = (process.env.ASSET_BASE_URL || '').replace(/\/+$/, '');
+const ASSET_BASE_URL =
+  !configuredAssetBase ||
+  configuredAssetBase === 'https://ticu-frontend.vercel.app' ||
+  configuredAssetBase === 'https://ticu.vercel.app'
+    ? STOREFRONT_ORIGIN
+    : configuredAssetBase;
 const PUBLIC_API_ORIGIN = (process.env.PUBLIC_API_ORIGIN || 'https://ticu-backend.vercel.app').replace(/\/+$/, '');
 
 function encodePathSegments(p) {
