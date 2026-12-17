@@ -74,7 +74,10 @@ async function protectPdf(inputBytes, options = {}) {
   const bookTitle = sanitize(options.bookTitle).slice(0, 120) || 'TICU book';
   const licenseId = sanitize(options.licenseId).slice(0, 80);
   const downloadNumber = Number(options.downloadNumber) || 0;
-  const maxDownloads = Number(options.maxDownloads) || 2;
+  const maxDownloads = Number(options.maxDownloads) || 1;
+  const copyLabel =
+    sanitize(options.copyLabel).slice(0, 40) ||
+    `Copy ${downloadNumber}/${maxDownloads}`;
   const downloadedAt = options.downloadedAt ? new Date(options.downloadedAt) : new Date();
   const stamp = Number.isNaN(downloadedAt.getTime())
     ? new Date().toISOString()
@@ -105,7 +108,7 @@ async function protectPdf(inputBytes, options = {}) {
   const licenseLine = [
     `Licensed to ${buyerName}${buyerEmail ? ` <${buyerEmail}>` : ''}`,
     `Purchase #${purchaseId}`,
-    `Copy ${downloadNumber}/${maxDownloads}`,
+    copyLabel,
     licenseId ? `License ${licenseId}` : null,
     stamp,
   ]

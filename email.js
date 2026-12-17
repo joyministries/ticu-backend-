@@ -7,6 +7,28 @@ const { protectPdf } = require('./pdf-protect');
 
 let transporter = null;
 
+const EMAIL_RESEND_LIMIT = 1;
+
+/**
+ * Atomically claim the single allowed purchase-email resend for an order.
+ * Returns true when the claim succeeded, false when the limit is already used.
+ */
+async function claimEmailResend(db, orderId) {
+  const updated = await db('ticu_orders')
+    .where({ id: Number(orderId) })
+    .where('email_resend_count', '<', EMAIL_RESEND_LIMIT)
+    .update({ email_resend_count: db.raw('email_resend_count + 1') });
+  return Number(updated) > 0;
+}
+
+/** Give a claimed resend slot back when the send did not happen. */
+async function releaseEmailResend(db, orderId) {
+  await db('ticu_orders')
+    .where({ id: Number(orderId) })
+    .where('email_resend_count', '>', 0)
+    .update({ email_resend_count: db.raw('email_resend_count - 1') });
+}
+
 function isConfigured() {
   return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
 }
@@ -275,9 +297,9 @@ async function buildReceiptAttachment({
     }
 
     y -= 14;
-    draw('Download your books from My Purchases (2 downloads per purchase).', 48, 8, false, gray);
+    draw('Download your books from My Purchases (1 download per purchase).', 48, 8, false, gray);
     y -= 12;
-    draw('Each download is watermarked and licensed to your account.', 48, 8, false, gray);
+    draw('You can resend this email once. Each copy is watermarked and licensed to your account.', 48, 8, false, gray);
 
     doc.setTitle(`TICU receipt - order #${order.id}`);
     doc.setAuthor('TICU Online Store');
@@ -300,16 +322,15 @@ async function buildReceiptAttachment({
 }
 
 /**
- * Build the protected ebook attachments for the delivery email. Each attached
- * copy is reserved against the purchase license first (so the email attachment
- * counts as one of the two downloads), rendered with the buyer watermark, and
- * released again if the email fails to send.
+ * Build the protected ebook attachments for the delivery email. Every attached
+ * copy is rendered with the buyer watermark. The email attachment is a delivery
+ * copy and does NOT consume the one permitted website download.
  */
 async function buildBookAttachments({ db, order, user, to, items, booksById }) {
   const attachments = [];
-  const reservations = [];
+  const delivered = [];
   const skipped = [];
-  if (!db) return { attachments, reservations, skipped };
+  if (!db) return { attachments, delivered, skipped };
 
   const maxTotalBytes = Number(process.env.EMAIL_MAX_ATTACHMENT_BYTES || 20 * 1024 * 1024);
   let totalBytes = 0;
@@ -346,18 +367,6 @@ async function buildBookAttachments({ db, order, user, to, items, booksById }) {
       });
     }
 
-    let reservation;
-    try {
-      reservation = await licenses.reserveDownloadSlot(db, {
-        licenseId: license.id,
-        userId: order.user_id,
-        bookId,
-      });
-    } catch (error) {
-      skipped.push({ bookId, reason: error.code || 'reserve-failed' });
-      continue;
-    }
-
     let protectedBytes;
     try {
       const source = fs.readFileSync(pdfPath);
@@ -367,12 +376,11 @@ async function buildBookAttachments({ db, order, user, to, items, booksById }) {
         purchaseId: order.id,
         bookTitle: book.name || item.title || 'TICU book',
         licenseId: license.id,
-        downloadNumber: reservation.downloadNumber,
-        maxDownloads: reservation.license.max_downloads,
+        copyLabel: 'Email delivery',
+        maxDownloads: license.max_downloads,
         downloadedAt: new Date(),
       });
     } catch (error) {
-      await licenses.releaseDownloadSlot(db, license.id);
       console.error(
         `[email] book PDF protection failed for order ${order?.id} book ${bookId}:`,
         error.message
@@ -382,13 +390,12 @@ async function buildBookAttachments({ db, order, user, to, items, booksById }) {
     }
 
     if (totalBytes + protectedBytes.length > maxTotalBytes) {
-      await licenses.releaseDownloadSlot(db, license.id);
       skipped.push({ bookId, reason: 'email-size-limit' });
       continue;
     }
 
     totalBytes += protectedBytes.length;
-    reservations.push({ licenseId: license.id, bookId });
+    delivered.push({ licenseId: license.id, bookId });
     attachments.push({
       filename: safePdfName(book.name || item.title),
       content: protectedBytes,
@@ -396,7 +403,7 @@ async function buildBookAttachments({ db, order, user, to, items, booksById }) {
     });
   }
 
-  return { attachments, reservations, skipped };
+  return { attachments, delivered, skipped };
 }
 
 async function sendPurchaseEmail({ db, order, user, items, booksById }) {
@@ -434,7 +441,7 @@ async function sendPurchaseEmail({ db, order, user, items, booksById }) {
   });
   const {
     attachments: bookAttachments,
-    reservations,
+    delivered,
     skipped,
   } = await buildBookAttachments({ db, order, user, to, items, booksById });
   const attachments = [...receiptAttachments, ...bookAttachments];
@@ -469,7 +476,7 @@ async function sendPurchaseEmail({ db, order, user, items, booksById }) {
     '',
     `Open My Purchases: ${url}`,
     '',
-    "Need another copy? Downloads are limited to two per book. Keep each copy safe, as you won't be able to download it again after that. Reading online is always available, with no limit.",
+    "Need another copy? Downloads are limited to one per book, and you can resend this email one more time from My Purchases. Reading online is always available, with no limit.",
     '',
     'Your download links are tied to your TICU account.',
     '',
@@ -494,7 +501,7 @@ async function sendPurchaseEmail({ db, order, user, items, booksById }) {
       ${attachedHtml}
       <p style="font-size:14px;line-height:1.6;margin:14px 0;">You can also read your books online anytime from our site. Just click the link below, sign in, and open any book from your purchases:</p>
       <p style="margin:20px 0;"><a href="${escapeHtml(url)}" style="display:inline-block;background:#0369a1;color:#ffffff;text-decoration:none;font-weight:700;padding:11px 18px;border-radius:6px;">Open My Purchases</a></p>
-      <p style="font-size:14px;line-height:1.6;margin:14px 0;">Need another copy? Downloads are limited to two per book. Keep each copy safe, as you won't be able to download it again after that. Reading online is always available, with no limit.</p>
+      <p style="font-size:14px;line-height:1.6;margin:14px 0;">Need another copy? Downloads are limited to one per book, and you can resend this email one more time from My Purchases. Reading online is always available, with no limit.</p>
       <p style="font-size:13px;line-height:1.6;margin:14px 0;">Your download links are tied to your TICU account.</p>
       <p style="font-size:11px;line-height:1.6;color:#6b7280;margin-top:22px;border-top:1px solid #e5e7eb;padding-top:12px;">© 2026 TICU Online Store. All rights reserved. This book is licensed for your personal use only. Reproducing, sharing, or distributing it without written permission is prohibited.</p>
     </div>
@@ -509,11 +516,11 @@ async function sendPurchaseEmail({ db, order, user, items, booksById }) {
       html,
       attachments,
     });
-    for (const reservation of reservations) {
+    for (const item of delivered) {
       await licenses.logAttempt(db, {
-        licenseId: reservation.licenseId,
+        licenseId: item.licenseId,
         userId: order.user_id,
-        bookId: reservation.bookId,
+        bookId: item.bookId,
         purchaseId: order.id,
         action: 'email_delivery',
         success: true,
@@ -531,19 +538,11 @@ async function sendPurchaseEmail({ db, order, user, items, booksById }) {
     };
   } catch (error) {
     console.error(`[email] send failed for order ${order?.id}:`, error.message);
-    for (const reservation of reservations) {
-      try {
-        await licenses.releaseDownloadSlot(db, reservation.licenseId);
-      } catch (releaseError) {
-        console.error(
-          `[email] failed to release download slot for license ${reservation.licenseId}:`,
-          releaseError.message
-        );
-      }
+    for (const item of delivered) {
       await licenses.logAttempt(db, {
-        licenseId: reservation.licenseId,
+        licenseId: item.licenseId,
         userId: order.user_id,
-        bookId: reservation.bookId,
+        bookId: item.bookId,
         purchaseId: order.id,
         action: 'email_delivery',
         success: false,
@@ -717,6 +716,9 @@ async function sendAdminPurchaseNotification({ order, user, items }) {
 }
 
 module.exports = {
+  EMAIL_RESEND_LIMIT,
+  claimEmailResend,
+  releaseEmailResend,
   sendPurchaseEmail,
   sendAdminPurchaseNotification,
   buildReceiptAttachment,

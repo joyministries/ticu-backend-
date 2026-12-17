@@ -2,7 +2,7 @@
  * Per-purchase ebook licenses.
  *
  * The license row (purchase_id + book_id) is the source of truth for:
- *  - download_count / max_downloads (default 2)
+ *  - download_count / max_downloads (default 1)
  *  - max_devices (default 3)
  *  - active / revoked status
  *
@@ -49,7 +49,7 @@ async function ensureLicense(db, { userId, bookId, purchaseId }) {
       book_id: bid,
       license_key: makeLicenseKey(),
       download_count: 0,
-      max_downloads: 2,
+      max_downloads: 1,
       max_devices: 3,
       status: 'active',
     });
@@ -238,61 +238,6 @@ async function reserveAccess(db, payload, action) {
 }
 
 /**
- * Reserve a download slot without a signed URL. Used when the purchase email
- * attaches a protected copy of the book: that attachment is download 1 of 2.
- */
-async function reserveDownloadSlot(db, { licenseId, userId, bookId }) {
-  return db.transaction(async (trx) => {
-    const license = await trx('ticu_book_licenses')
-      .where({ id: Number(licenseId) })
-      .forUpdate()
-      .first();
-    if (!license) {
-      throw makeError('LICENSE_NOT_FOUND', 'This purchase license could not be found.');
-    }
-    if (license.status !== 'active') {
-      throw makeError('LICENSE_REVOKED', 'This purchase license has been revoked.');
-    }
-    if (
-      Number(license.user_id) !== Number(userId) ||
-      Number(license.book_id) !== Number(bookId)
-    ) {
-      throw makeError('TOKEN_INVALID', 'This download link is invalid or has expired.');
-    }
-    if (Number(license.download_count) >= Number(license.max_downloads)) {
-      throw makeError(
-        'DOWNLOAD_LIMIT_REACHED',
-        'Download limit reached. You can continue reading online.'
-      );
-    }
-    await trx('ticu_book_licenses')
-      .where({ id: license.id })
-      .update({
-        download_count: trx.raw('download_count + 1'),
-        updated_at: new Date(),
-      });
-    const updated = await trx('ticu_book_licenses').where({ id: license.id }).first();
-    return {
-      license: updated,
-      downloadNumber: Number(updated.download_count),
-    };
-  });
-}
-
-/** Put an email-delivery slot back if the email could not be sent. */
-async function releaseDownloadSlot(db, licenseId) {
-  await db.transaction(async (trx) => {
-    await trx('ticu_book_licenses')
-      .where({ id: Number(licenseId) })
-      .where('download_count', '>', 0)
-      .update({
-        download_count: trx.raw('download_count - 1'),
-        updated_at: new Date(),
-      });
-  });
-}
-
-/**
  * If PDF processing fails before delivery starts, put the reserved slot and
  * one-time token back so a transient error does not cost the buyer a download.
  */
@@ -339,8 +284,6 @@ module.exports = {
   registerDevice,
   createTokenRecord,
   reserveAccess,
-  reserveDownloadSlot,
-  releaseDownloadSlot,
   releaseDownloadReservation,
   logAttempt,
 };
