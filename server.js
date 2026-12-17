@@ -14,7 +14,12 @@ const payfast = require('./payfast');
 const downloads = require('./downloads');
 const licenses = require('./licenses');
 const { protectPdf } = require('./pdf-protect');
-const { sendPurchaseEmail, sendAdminPurchaseNotification } = require('./email');
+const {
+  sendPurchaseEmail,
+  sendAdminPurchaseNotification,
+  claimEmailResend,
+  releaseEmailResend,
+} = require('./email');
 
 const app = express();
 const PORT = process.env.PORT || 3002;
@@ -370,13 +375,13 @@ function licenseSummary(license) {
     return {
       downloads_used: 0,
       downloads_remaining: 0,
-      max_downloads: 2,
+      max_downloads: 1,
       limit_reached: false,
       license_status: 'missing',
     };
   }
   const used = Number(license.download_count) || 0;
-  const max = Number(license.max_downloads) || 2;
+  const max = Number(license.max_downloads) || 1;
   return {
     license_id: license.id,
     license_status: license.status,
@@ -2250,7 +2255,7 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
   }
 });
 
-// Resend the purchase email (buyer or admin). Safe to call repeatedly.
+// Resend the purchase email (buyer or admin). One resend per order.
 app.post('/api/orders/:id/resend-email', requireAuth, async (req, res) => {
   try {
     const order = await db('ticu_orders').where('id', req.params.id).first();
@@ -2264,18 +2269,38 @@ app.post('/api/orders/:id/resend-email', requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: 'This order has not been paid yet.' });
     }
 
+    const limitResponse = {
+      success: false,
+      code: 'EMAIL_RESEND_LIMIT_REACHED',
+      error: 'Email resend limit reached. You can only resend this purchase email once.',
+    };
+    if (Number(order.email_resend_count || 0) >= 1) {
+      return res.status(429).json(limitResponse);
+    }
+
+    // Atomically claim the single resend slot so two concurrent requests cannot both send.
+    const claimed = await claimEmailResend(db, order.id);
+    if (!claimed) {
+      return res.status(429).json(limitResponse);
+    }
+
     order.items = parseItems(order.items);
     const result = await sendOrderEmailIfNeeded({
       ...order,
-      email_sent_at: null // an explicit resend ignores the previous send
+      email_sent_at: null, // an explicit resend ignores the previous send
+      email_resend_count: Number(order.email_resend_count || 0) + 1,
     });
 
     if (result.sent) {
       return res.json({
         success: true,
-        data: { sent: true, to: order.delivery_email }
+        data: { sent: true, to: order.delivery_email, resends_remaining: 0 },
       });
     }
+
+    // The send did not happen, so give the resend slot back.
+    await releaseEmailResend(db, order.id);
+
     const message =
       result.reason === 'not-configured'
         ? 'Email delivery is not set up yet. Your books are available in My Purchases.'
@@ -2651,7 +2676,7 @@ async function serveBookFile(req, res, disposition) {
 
     const license = reserved.license;
     const purchaseId = license.purchase_id ?? entry.order_id;
-    const maxDownloads = Number(license.max_downloads) || 2;
+    const maxDownloads = Number(license.max_downloads) || 1;
     const downloadNumber = reserved.downloadNumber;
 
     let protectedBytes;

@@ -15,6 +15,7 @@ const crypto = require('crypto');
 const knex = require('knex');
 const config = require('../knexfile');
 const licenses = require('../licenses');
+const email = require('../email');
 
 const db = knex(config[process.env.NODE_ENV || 'development']);
 const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -130,36 +131,32 @@ test('two concurrent downloads cannot exceed the per-purchase limit', async () =
   }
 });
 
-test('default 2-download allowance allows exactly two copies then blocks the third', async () => {
+test('new licenses default to one site download and block the second', async () => {
   const s = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   let uid = null;
   let lid = null;
   try {
     const [userResult] = await db('ticu_users').insert({
-      username: `limit-two-${s}`.slice(0, 50),
-      email: `limit-two-${s}@example.test`,
+      username: `limit-one-${s}`.slice(0, 50),
+      email: `limit-one-${s}@example.test`,
       password_hash: 'not-a-real-hash',
       first_name: 'Limit',
-      last_name: 'Two',
+      last_name: 'One',
       role: 'user',
       is_active: true,
     });
     uid = userResult;
     const book = await db('ticu_items').select('id').orderBy('id', 'asc').first();
-    const [licenseResult] = await db('ticu_book_licenses').insert({
-      purchase_id: null,
-      user_id: uid,
-      book_id: book.id,
-      license_key: crypto.randomBytes(24).toString('hex'),
-      download_count: 0,
-      max_downloads: 2,
-      max_devices: 3,
-      status: 'active',
+    const license = await licenses.ensureLicense(db, {
+      userId: uid,
+      bookId: book.id,
+      purchaseId: null,
     });
-    lid = licenseResult;
+    lid = license.id;
+    assert.equal(Number(license.max_downloads), 1, 'new license must default to 1 download');
 
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-    const jtis = [0, 1, 2].map(() => crypto.randomBytes(16).toString('hex'));
+    const jtis = [0, 1].map(() => crypto.randomBytes(16).toString('hex'));
     for (const jti of jtis) {
       await db('ticu_download_tokens').insert({
         jti,
@@ -168,8 +165,8 @@ test('default 2-download allowance allows exactly two copies then blocks the thi
         book_id: book.id,
         purchase_id: null,
         purpose: 'download',
-        session_id: `test-two-${s}`,
-        device_id_hash: licenses.hashDeviceId(`device-two-${s}`),
+        session_id: `test-one-${s}`,
+        device_id_hash: licenses.hashDeviceId(`device-one-${s}`),
         expires_at: expiresAt,
       });
     }
@@ -179,19 +176,19 @@ test('default 2-download allowance allows exactly two copies then blocks the thi
       o: null,
       l: lid,
       p: 'download',
-      s: `test-two-${s}`,
+      s: `test-one-${s}`,
       j: jti,
       e: Date.now() + 5 * 60 * 1000,
     });
     const results = await Promise.allSettled(
       jtis.map((jti) => licenses.reserveAccess(db, payload(jti), 'download'))
     );
-    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 2);
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
     assert.equal(results.filter((r) => r.status === 'rejected').length, 1);
     const rejected = results.find((r) => r.status === 'rejected');
     assert.equal(rejected.reason.code, 'DOWNLOAD_LIMIT_REACHED');
-    const license = await db('ticu_book_licenses').where({ id: lid }).first();
-    assert.equal(Number(license.download_count), 2);
+    const row = await db('ticu_book_licenses').where({ id: lid }).first();
+    assert.equal(Number(row.download_count), 1);
   } finally {
     if (lid) {
       await db('ticu_download_tokens').where({ license_id: lid }).del();
@@ -225,7 +222,7 @@ test('license device limit and revocation are enforced', async () => {
       book_id: book.id,
       license_key: crypto.randomBytes(24).toString('hex'),
       download_count: 0,
-      max_downloads: 2,
+      max_downloads: 1,
       max_devices: 1,
       status: 'active',
     });
@@ -293,14 +290,10 @@ test('license device limit and revocation are enforced', async () => {
   }
 });
 
-after(async () => {
-  await db.destroy();
-});
-
-test('email delivery reserves and releases download slots', async () => {
+test('purchase email resend is limited to one per order', async () => {
   const s = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   let uid = null;
-  let lid = null;
+  let oid = null;
   try {
     const [userResult] = await db('ticu_users').insert({
       username: `limit-email-${s}`.slice(0, 50),
@@ -312,63 +305,39 @@ test('email delivery reserves and releases download slots', async () => {
       is_active: true,
     });
     uid = userResult;
-    const book = await db('ticu_items').select('id').orderBy('id', 'asc').first();
-    const [licenseResult] = await db('ticu_book_licenses').insert({
-      purchase_id: null,
+    const [orderResult] = await db('ticu_orders').insert({
       user_id: uid,
-      book_id: book.id,
-      license_key: crypto.randomBytes(24).toString('hex'),
-      download_count: 0,
-      max_downloads: 2,
-      max_devices: 3,
-      status: 'active',
+      currency: 'USD',
+      subtotal: 0,
+      tax: 0,
+      total: 0,
+      status: 'completed',
+      items: JSON.stringify([]),
     });
-    lid = licenseResult;
+    oid = orderResult;
+    assert.equal(await email.claimEmailResend(db, oid), true);
 
-    const first = await licenses.reserveDownloadSlot(db, {
-      licenseId: lid,
-      userId: uid,
-      bookId: book.id,
-    });
-    assert.equal(first.downloadNumber, 1);
+    // A concurrent second claim must be rejected while the slot is held.
+    assert.equal(await email.claimEmailResend(db, oid), false);
+    let order = await db('ticu_orders').where({ id: oid }).first();
+    assert.equal(Number(order.email_resend_count), 1);
 
-    const second = await licenses.reserveDownloadSlot(db, {
-      licenseId: lid,
-      userId: uid,
-      bookId: book.id,
-    });
-    assert.equal(second.downloadNumber, 2);
+    // A failed send releases the slot so the buyer can try again.
+    await email.releaseEmailResend(db, oid);
+    order = await db('ticu_orders').where({ id: oid }).first();
+    assert.equal(Number(order.email_resend_count), 0);
+    assert.equal(await email.claimEmailResend(db, oid), true);
 
-    await assert.rejects(
-      () =>
-        licenses.reserveDownloadSlot(db, {
-          licenseId: lid,
-          userId: uid,
-          bookId: book.id,
-        }),
-      (error) => error.code === 'DOWNLOAD_LIMIT_REACHED'
-    );
-
-    // A failed email releases the slot it reserved.
-    await licenses.releaseDownloadSlot(db, lid);
-    let license = await db('ticu_book_licenses').where({ id: lid }).first();
-    assert.equal(Number(license.download_count), 1);
-
-    const third = await licenses.reserveDownloadSlot(db, {
-      licenseId: lid,
-      userId: uid,
-      bookId: book.id,
-    });
-    assert.equal(third.downloadNumber, 2);
-    license = await db('ticu_book_licenses').where({ id: lid }).first();
-    assert.equal(Number(license.download_count), 2);
+    // The single allowed resend is now consumed.
+    assert.equal(await email.claimEmailResend(db, oid), false);
+    order = await db('ticu_orders').where({ id: oid }).first();
+    assert.equal(Number(order.email_resend_count), 1);
   } finally {
-    if (lid) {
-      await db('ticu_download_tokens').where({ license_id: lid }).del();
-      await db('ticu_license_devices').where({ license_id: lid }).del();
-      await db('ticu_download_logs').where({ license_id: lid }).del();
-      await db('ticu_book_licenses').where({ id: lid }).del();
-    }
+    if (oid) await db('ticu_orders').where({ id: oid }).del();
     if (uid) await db('ticu_users').where({ id: uid }).del();
   }
+});
+
+after(async () => {
+  await db.destroy();
 });
